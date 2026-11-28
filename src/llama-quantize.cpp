@@ -361,6 +361,11 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
     // TODO: avoid hardcoded tensor names - use the TN_* constants
     const llm_arch arch = qs.model.arch;
 
+    // Reasoning-effort steering vectors stay F32 (they are added to the MoE output as-is).
+    if (name.find("ffn_effort_steer.weight") != std::string::npos) {
+        return GGML_TYPE_F32;
+    }
+
     // Raon-1/Xing4.0: keep MLA latents at source precision for Q6_K/Q8_0.
     if ((arch == LLM_ARCH_RAON1 || arch == LLM_ARCH_RAON1_NANO || arch == LLM_ARCH_XING4_0) &&
             (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) &&
@@ -1751,10 +1756,18 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         // do not quantize relative position bias (T5)
         quantize &= name.find("attn_rel_b.weight") == std::string::npos;
 
-        // Xing4.0: do not quantize the mHC projection weights
-        if (model.arch == LLM_ARCH_XING4_0) {
+        // do not quantize the mHC projection weights
+        if (model.arch == LLM_ARCH_XING4_0 || model.arch == LLM_ARCH_SENSENOVA_LOOP) {
             quantize &= name.find("hc_attn_fn.weight") == std::string::npos;
             quantize &= name.find("hc_ffn_fn.weight")  == std::string::npos;
+        }
+
+        if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+            quantize &= name.find("_conv.weight")  == std::string::npos;
+            quantize &= name.find("_clip.weight")  == std::string::npos;
+            quantize &= name.find("attn_rel_bias") == std::string::npos;
+            quantize &= name.find("loop_")         == std::string::npos;
+            quantize &= name.find("_res_query.weight") == std::string::npos;
         }
 
         // quantize the extra output tensor
@@ -2337,10 +2350,18 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
         // do not quantize relative position bias (T5)
         quantize &= name.find("attn_rel_b.weight") == std::string::npos;
 
-        // Xing4.0: do not quantize the mHC projection weights
-        if (model.arch == LLM_ARCH_XING4_0) {
+        // do not quantize the mHC projection weights
+        if (model.arch == LLM_ARCH_XING4_0 || model.arch == LLM_ARCH_SENSENOVA_LOOP) {
             quantize &= name.find("hc_attn_fn.weight") == std::string::npos;
             quantize &= name.find("hc_ffn_fn.weight")  == std::string::npos;
+        }
+
+        if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+            quantize &= name.find("_conv.weight")  == std::string::npos;
+            quantize &= name.find("_clip.weight")  == std::string::npos;
+            quantize &= name.find("attn_rel_bias") == std::string::npos;
+            quantize &= name.find("loop_")         == std::string::npos;
+            quantize &= name.find("_res_query.weight") == std::string::npos;
         }
 
         if (quantize) {

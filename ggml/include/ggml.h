@@ -752,6 +752,7 @@ extern "C" {
 
         GGML_OP_FMA,
         GGML_OP_MULTI_ADD_UNARY,
+        GGML_OP_INKLING2_CLIP,
 
         GGML_OP_COUNT,
     };
@@ -1500,6 +1501,13 @@ extern "C" {
             struct ggml_tensor  * c,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
+
+    GGML_API struct ggml_tensor * ggml_inkling2_clip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float scale, float bias,
+            float limit,
+            float clamp_min, float clamp_max);
 
     //
     // *** from mainline begin ***
@@ -2614,6 +2622,14 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // table: [distance, query head, query row]; the last distance entry applies beyond the table extent.
+    // positions follow query and KV view order.
+    GGML_API void ggml_flash_attn_ext_add_rel_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * pos_q,
+            struct ggml_tensor * pos_k);
+
     // Latent attention over a packed K/V cache with an independently-visible K/V prefix.
     // The value vector of cache row n is cache[dv_off .. dv_off+dv, n] (MLA "absorbed"
     // layout: openPangu packs [ckv|k_pe] -> dv_off=0; DeepSeek/GLM_DSA packs [k_pe|ckv]
@@ -3043,6 +3059,16 @@ extern "C" {
     // when plan.work_size > 0, caller must allocate memory for plan.work_data
     GGML_API struct ggml_cplan ggml_graph_plan   (const struct ggml_cgraph * cgraph, int n_threads /*= GGML_DEFAULT_N_THREADS*/);
     GGML_API enum ggml_status  ggml_graph_compute(      struct ggml_cgraph * cgraph, struct ggml_cplan * cplan);
+
+    // Copy host memory ranges in parallel with the thread team and CPU placement of the last
+    // ggml_graph_compute call. Call from the thread that runs ggml_graph_compute.
+    // Returns false (nothing copied) if no such team exists (no OpenMP, or a single thread).
+    struct ggml_host_copy_range {
+        void       * dst;
+        const void * src;
+        size_t       bytes;
+    };
+    GGML_API bool              ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_items);
     // same as ggml_graph_compute() but the work data is allocated as a part of the context
     // note: the drawback of this API is that you must have ensured that the context has enough memory for the work data
     GGML_API enum ggml_status  ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads);
