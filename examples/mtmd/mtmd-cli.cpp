@@ -155,7 +155,6 @@ struct mtmd_cli_context {
             LOG_ERR("Model does not have chat template.\n");
             LOG_ERR("  For old llava models, you may need to use '--chat-template vicuna'\n");
             LOG_ERR("  For MobileVLM models, use '--chat-template deepseek'\n");
-            LOG_ERR("  For Mistral Small 3.1, use '--chat-template mistral-v7'\n");
             exit(1);
         }
 
@@ -315,6 +314,8 @@ int main(int argc, char ** argv) {
 
     common_params params;
     params.sparams.temp = 0.2; // lower temp by default for better quality
+    // built-in template names (e.g. mistral-v7-tekken) only work on the non-jinja path; use --jinja to override
+    params.use_jinja = false;
 
     if (!gpt_params_parse(argc, argv, params)) {
         return 1;
