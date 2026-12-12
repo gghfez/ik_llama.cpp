@@ -71,6 +71,7 @@
 
 #define TN_POS_EMBD        "%s.position_embd.weight"
 #define TN_CLASS_EMBD      "v.class_embd"
+#define TN_CLASS_POS_EMBD  "v.class_position_embd.weight" // inkling2v
 #define TN_PATCH_EMBD      "v.patch_embd.weight"  // not rename tensor with ".0" postfix for backward compat
 #define TN_PATCH_EMBD_1    "v.patch_embd.weight.1"
 #define TN_PATCH_BIAS      "v.patch_embd.bias"
@@ -226,6 +227,7 @@ enum projector_type {
     PROJECTOR_TYPE_GLM4V,
     PROJECTOR_TYPE_MIMOVL,
     PROJECTOR_TYPE_MIMO_AUDIO,
+    PROJECTOR_TYPE_INKLING2V,
     PROJECTOR_TYPE_UNKNOWN,
 
 };
@@ -265,6 +267,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_GLM4V,      "glm4v"},
     { PROJECTOR_TYPE_MIMOVL,    "mimovl"},
     { PROJECTOR_TYPE_MIMO_AUDIO,"mimo_audio"},
+    { PROJECTOR_TYPE_INKLING2V,  "inkling2v"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {
@@ -272,6 +275,11 @@ static projector_type clip_projector_type_from_string(const std::string & str) {
         if (pair.second == str) {
             return pair.first;
         }
+    }
+    // upstream llama.cpp (and unsloth's DeepSeek-V4.1 mmproj) name the V4.1 vision projector
+    // "deepseek41v"; tensors, hparams and preprocessing are the ones PROJECTOR_TYPE_DEEPSEEK41 reads
+    if (str == "deepseek41v") {
+        return PROJECTOR_TYPE_DEEPSEEK41;
     }
     return PROJECTOR_TYPE_UNKNOWN;
 }

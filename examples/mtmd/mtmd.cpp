@@ -99,7 +99,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* verbosity         */ GGML_LOG_LEVEL_INFO,
         /* image_marker      */ MTMD_DEFAULT_IMAGE_MARKER,
         /* media_marker      */ mtmd_default_marker(),
-        /* flash_attn_type   */ LLAMA_FLASH_ATTN_TYPE_AUTO,
+        /* flash_attn_type   */ LLAMA_FLASH_ATTN_TYPE_DISABLED,
         /* image_min_tokens  */ -1,
         /* image_max_tokens  */ -1,
         /* kq_type           */ GGML_TYPE_F32,
@@ -168,7 +168,7 @@ struct mtmd_context {
         clip_context_params ctx_clip_params {
             /* use_gpu           */ ctx_params.use_gpu,
             /* verbosity         */ ctx_params.verbosity,
-            /* flash_attn_type   */ CLIP_FLASH_ATTN_TYPE_DISABLED,
+            /* flash_attn_type   */ mtmd_get_clip_flash_attn_type(ctx_params.flash_attn_type),
             /* image_min_tokens  */ ctx_params.image_min_tokens,
             /* image_max_tokens  */ ctx_params.image_max_tokens,
             /* kq_type           */ ctx_params.kq_type,
@@ -305,6 +305,10 @@ struct mtmd_context {
             img_beg = "<|im_start|>";
             img_end = "<|im_end|>";
 
+        }
+        else if (proj == PROJECTOR_TYPE_INKLING2V) {
+            // <|content_image|> opens the image block
+            img_beg = "<|content_image|>";
         }
         else if (proj == PROJECTOR_TYPE_GEMMA4V || proj == PROJECTOR_TYPE_GEMMA4UV) {
             // <|image> ... (image embeddings) ... <image|>

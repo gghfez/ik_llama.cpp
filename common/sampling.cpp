@@ -544,6 +544,97 @@ static bool llama_sampling_greedy_from_logits(
     return params.n_probs == 0 && !grammar_first;
 }
 
+// k of the top_k that llama_sampling_sample_impl() applies first, or 0 if another step reads the candidates before it
+static int32_t sampling_leading_top_k(const struct common_sampler * ctx_sampling) {
+    const common_params_sampling & params = ctx_sampling->params;
+    if (params.temp <= 0.0f || params.mirostat != 0 ||
+        (params.adaptive_target >= 0.0f && ctx_sampling->adapt_p_ctx != nullptr)) {
+        return 0;
+    }
+    if (ctx_sampling->elb_states.size() > ctx_sampling->elb_idx) {
+        return 0; // an expiring bias can change dry_multiplier in params but not in the DRY sampler
+    }
+    if (common_reasoning_budget_get_state(ctx_sampling->rbudget) == REASONING_BUDGET_FORCING) {
+        return 0;
+    }
+    for (const auto type : params.samplers_sequence) {
+        if (type == llama_sampler_type::DRY && params.dry_multiplier == 0.0f) {
+            continue;
+        }
+        if (type == llama_sampler_type::TOP_K && params.top_k > 0) {
+            return std::max(params.top_k, params.min_keep);
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// grammar check in logit order until the k best valid candidates are known; all of them on a tie
+static void sampling_grammar_apply_top_k(
+                  struct common_sampler * ctx_sampling,
+                  struct llama_context * ctx_main,
+                  llama_token_data_array & cur_p,
+                  int32_t k) {
+    const int32_t n = cur_p.size;
+    std::vector<std::pair<float, int32_t>> order(n);
+    for (int32_t i = 0; i < n; ++i) {
+        order[i] = { cur_p.data[i].logit, i };
+    }
+    const auto greater = [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+        return a.first > b.first;
+    };
+
+    std::vector<llama_token_data> chunk;
+    std::vector<float> valid;
+    int32_t n_done = 0;
+    int32_t n_step = std::max(4*k, 64);
+    while (n_done < n) {
+        const int32_t end = std::min(n, n_done + n_step);
+        std::nth_element(order.begin() + n_done, order.begin() + end, order.end(), greater);
+        chunk.resize(end - n_done);
+        for (int32_t j = n_done; j < end; ++j) {
+            chunk[j - n_done] = cur_p.data[order[j].second];
+        }
+        llama_token_data_array chunk_p = { chunk.data(), chunk.size(), false };
+        llama_grammar_apply(ctx_sampling->grammar, ctx_main, &chunk_p);
+        for (int32_t j = n_done; j < end; ++j) {
+            const float logit = chunk[j - n_done].logit;
+            cur_p.data[order[j].second].logit = logit;
+            if (logit != -INFINITY) {
+                valid.push_back(logit);
+            }
+        }
+        n_done = end;
+        n_step *= 4;
+        if (n_done == n || (int32_t) valid.size() < k) {
+            continue;
+        }
+        const auto kth = valid.begin() + (k - 1);
+        std::nth_element(valid.begin(), kth, valid.end(), [](float a, float b) { return a > b; });
+        std::sort(valid.begin(), kth, [](float a, float b) { return a > b; });
+        bool unique = *kth > order[n_done].first;
+        for (auto it = valid.begin(); unique && it != kth; ++it) {
+            unique = *it > *(it + 1);
+        }
+        for (auto it = kth + 1; unique && it != valid.end(); ++it) {
+            unique = *it < *kth;
+        }
+        if (unique) {
+            return;
+        }
+        n_step = n;
+    }
+}
+
+static llama_token_data_array llama_sampling_prepare_impl(
+                  struct common_sampler * ctx_sampling,
+                  struct llama_context * ctx_main,
+                  struct llama_context * ctx_cfg,
+                  const int idx,
+                  bool grammar_first,
+                  std::vector<float> * original_logits,
+                  bool for_sampling);
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -568,14 +659,16 @@ static llama_token llama_sampling_sample_impl(
         return id;
     }
 
+    std::vector<float> original_logits;
+    llama_sampling_prepare_impl(ctx_sampling, ctx_main, ctx_cfg, idx, grammar_first, &original_logits, /* for_sampling= */ true);
+
+    // read after llama_sampling_prepare_impl(): an expiring sampling-parameter bias changes params there, and
+    // sampler_queue() reads params after it too
     const float   temp            = params.temp;
     const int     mirostat        = params.mirostat;
     const float   mirostat_tau    = params.mirostat_tau;
     const float   mirostat_eta    = params.mirostat_eta;
     const float   adaptive_target = params.adaptive_target;
-
-    std::vector<float> original_logits;
-    llama_sampling_prepare(ctx_sampling, ctx_main, ctx_cfg, idx, /* grammar_first= */ grammar_first, &original_logits);
     llama_token_data_array & cur_p = ctx_sampling->cur_p;
     if (ctx_sampling->grammar != NULL && !grammar_first) {
         GGML_ASSERT(!original_logits.empty());
@@ -586,11 +679,6 @@ static llama_token llama_sampling_sample_impl(
     float * logits = llama_get_logits_ith(ctx_main, idx);
     // apply reasoning budget first
     common_reasoning_budget_apply(rbudget, &cur_p);
-    // Sample grammar first for resampling
-    if (ctx_sampling->grammar != NULL && grammar_first && grammar_should_apply(ctx_sampling)) {
-        // Apply grammar constraints to all candidates
-        llama_grammar_apply(ctx_sampling->grammar, ctx_main, &cur_p);
-    }
 
     // llama_sampler_apply
     if (temp < 0.0) {
@@ -662,7 +750,8 @@ static llama_token_data_array llama_sampling_prepare_impl(
                   struct llama_context * ctx_cfg,
                   const int idx,
                   bool grammar_first,
-                  std::vector<float> * original_logits) {
+                  std::vector<float> * original_logits,
+                  bool for_sampling) {
     const common_params_sampling & params = ctx_sampling->params;
 
     const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
@@ -766,7 +855,12 @@ static llama_token_data_array llama_sampling_prepare_impl(
 
     // apply grammar checks before sampling logic
     if (grammar_first && ctx_sampling->grammar != NULL) {
-        llama_grammar_apply(ctx_sampling->grammar, ctx_main, &cur_p);
+        const int32_t k = for_sampling && !ctx_sampling->grammar->awaiting_trigger ? sampling_leading_top_k(ctx_sampling) : 0;
+        if (k > 0 && k < (int32_t) cur_p.size) {
+            sampling_grammar_apply_top_k(ctx_sampling, ctx_main, cur_p, k);
+        } else {
+            llama_grammar_apply(ctx_sampling->grammar, ctx_main, &cur_p);
+        }
     }
 
     return cur_p;
@@ -797,7 +891,7 @@ llama_token_data_array llama_sampling_prepare(
                   const int idx,
                   bool grammar_first,
                   std::vector<float> * original_logits) {
-    return llama_sampling_prepare_impl(ctx_sampling,ctx_main, ctx_cfg, idx, grammar_first, original_logits);
+    return llama_sampling_prepare_impl(ctx_sampling,ctx_main, ctx_cfg, idx, grammar_first, original_logits, /* for_sampling= */ false);
 }
 
 void common_sampler_accept(
@@ -1303,25 +1397,36 @@ common_grammar_trigger common_grammar_trigger::from_json(const json& in) {
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
 __attribute__((target("avx2")))
 static bool common_sampler_speculative_top1_avx2(const float * logits, const int n_vocab, int & best_id, float & max_val) {
-    if (n_vocab < 8) {
+    if (n_vocab < 16) {
         return false;
     }
 
-    __m256  max_v = _mm256_loadu_ps(logits);
-    __m256i id_v  = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    __m256 max_v1 = _mm256_loadu_ps(logits);
+    __m256 max_v2 = _mm256_loadu_ps(logits + 8);
+    __m256i id_v1 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    __m256i id_v2 = _mm256_add_epi32(id_v1, _mm256_set1_epi32(8));
+    const __m256i step = _mm256_set1_epi32(16);
+    __m256i cur_id1 = _mm256_add_epi32(id_v1, step);
+    __m256i cur_id2 = _mm256_add_epi32(id_v2, step);
 
-    const __m256i step = _mm256_set1_epi32(8);
-    __m256i cur_id = _mm256_add_epi32(id_v, step);
+    int i = 16;
+    for (; i + 15 < n_vocab; i += 16) {
+        const __m256 x1 = _mm256_loadu_ps(logits + i);
+        const __m256 x2 = _mm256_loadu_ps(logits + i + 8);
+        const __m256 gt_max1 = _mm256_cmp_ps(x1, max_v1, _CMP_GT_OQ);
+        const __m256 gt_max2 = _mm256_cmp_ps(x2, max_v2, _CMP_GT_OQ);
 
-    int i = 8;
-    for (; i + 7 < n_vocab; i += 8) {
-        const __m256 x = _mm256_loadu_ps(logits + i);
-        const __m256 gt_max = _mm256_cmp_ps(x, max_v, _CMP_GT_OQ);
-
-        max_v = _mm256_blendv_ps(max_v, x, gt_max);
-        id_v  = _mm256_blendv_epi8(id_v, cur_id, _mm256_castps_si256(gt_max));
-        cur_id = _mm256_add_epi32(cur_id, step);
+        max_v1 = _mm256_blendv_ps(max_v1, x1, gt_max1);
+        max_v2 = _mm256_blendv_ps(max_v2, x2, gt_max2);
+        id_v1  = _mm256_blendv_epi8(id_v1, cur_id1, _mm256_castps_si256(gt_max1));
+        id_v2  = _mm256_blendv_epi8(id_v2, cur_id2, _mm256_castps_si256(gt_max2));
+        cur_id1 = _mm256_add_epi32(cur_id1, step);
+        cur_id2 = _mm256_add_epi32(cur_id2, step);
     }
+
+    auto gt_max = _mm256_cmp_ps(max_v2, max_v1, _CMP_GT_OQ);
+    auto max_v = _mm256_blendv_ps(max_v1, max_v2, gt_max);
+    auto id_v  = _mm256_blendv_epi8(id_v1, id_v2, _mm256_castps_si256(gt_max));
 
     alignas(32) float max_buf[8];
     alignas(32) int id_buf[8];
@@ -1333,13 +1438,16 @@ static bool common_sampler_speculative_top1_avx2(const float * logits, const int
 
     for (int j = 1; j < 8; ++j) {
         if (max_buf[j] > max_val) {
-            max_val = max_buf[j]; best_id = id_buf[j];
+            max_val = max_buf[j];
+            best_id = id_buf[j];
+        } else if (max_buf[j] == max_val) {
+            best_id = std::min(best_id, id_buf[j]);
         }
     }
     for (; i < n_vocab; ++i) {
-
         if (logits[i] > max_val) {
-            max_val = logits[i]; best_id = i;
+            max_val = logits[i];
+            best_id = i;
         }
     }
     return true;

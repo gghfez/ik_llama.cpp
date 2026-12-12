@@ -1108,6 +1108,15 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
+    [GGML_TYPE_Q8_K128_R16] = {
+        .type_name                = "q8_k128_r16",
+        .blck_size                = 128,
+        .type_size                = sizeof(block_q8_k128_r16)/16,
+        .is_quantized             = true,
+        .vec_dot_type             = GGML_TYPE_Q8_K128,
+        .nrows                    = 1,
+        .row_meta_size            = 0,
+    },
     [GGML_TYPE_Q8_K_R16] = {
         .type_name                = "q8_k_r16",
         .blck_size                = QK_K,
@@ -1553,6 +1562,32 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_kss_ref,
         .vec_dot                  = vec_dot_iq4_kss_q8_k,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+        .row_meta_size            = 4,
+    },
+    [GGML_TYPE_IQ4_NT] = {
+        .type_name                = "iq4_nt",
+        .blck_size                = 128,
+        .type_size                = 128/2 + 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_iq4_nt,
+        .from_float               = quantize_row_iq4_nt,
+        .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_nt_ref,
+        .vec_dot                  = vec_dot_iq4_nt_q8_k128,
+        .vec_dot_type             = GGML_TYPE_Q8_K128,
+        .nrows                    = 1,
+        .row_meta_size            = 4,
+    },
+    [GGML_TYPE_IQ3_NT] = {
+        .type_name                = "iq3_nt",
+        .blck_size                = 128,
+        .type_size                = 3*128/8 + 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_iq3_nt,
+        .from_float               = quantize_row_iq3_nt,
+        .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_nt_ref,
+        .vec_dot                  = vec_dot_iq3_nt_q8_k128,
+        .vec_dot_type             = GGML_TYPE_Q8_K128,
         .nrows                    = 1,
         .row_meta_size            = 4,
     },
@@ -2330,6 +2365,8 @@ static float fudge_factors[GGML_TYPE_COUNT] = {
     [GGML_TYPE_IQ4_KS_R16] = 1.0f,
     [GGML_TYPE_IQ5_KS_R4]  = 1.0f,
     [GGML_TYPE_IQ4_KSS]    = 1.01f,
+    [GGML_TYPE_IQ4_NT]     = 1.0f,
+    [GGML_TYPE_IQ3_NT]     = 1.0f,
     [GGML_TYPE_IQ5_KS_R16] = 1.0f,
     [GGML_TYPE_IQ5_KS]     = 1.0f,
     [GGML_TYPE_Q8_K]       = 1.0f,
@@ -2385,7 +2422,8 @@ ggml_type_traits_t ggml_internal_get_type_traits(enum ggml_type type) {
 }
 
 static inline int ggml_packed_rows(enum ggml_type type) {
-    return type == GGML_TYPE_BF16_R16 || type == GGML_TYPE_Q8_K_R16 || type == GGML_TYPE_IQ3_KS_R16 || type == GGML_TYPE_Q8_0_R16 ? 16
+    return type == GGML_TYPE_BF16_R16 || type == GGML_TYPE_Q8_K_R16 || type == GGML_TYPE_IQ3_KS_R16 || type == GGML_TYPE_Q8_0_R16 ||
+           type == GGML_TYPE_Q8_K128_R16 ? 16
          : type == GGML_TYPE_Q8_K_R8 || type == GGML_TYPE_Q8_KV_R8 ||
            type == GGML_TYPE_Q8_0_R8 || type == GGML_TYPE_Q4_0_R8 ||
            type == GGML_TYPE_Q2_0_R8 ||
@@ -4895,9 +4933,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FMA",
     "MULTI_ADD_UNARY_SCALE",
     "INKLING2_CLIP",
+    "INKLING2_MIX",
+    "INKLING2_CONV",
+    "ADD_EXACT_COLS",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -5027,10 +5068,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "c + a*b",
     "c*sum(unary(x,y))",
     "inkling2_clip(x)",
+    "inkling2_mix(x,y)",
+    "inkling2_conv(s,x,c)",
+    "r+v*x[c]",
 
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5362,6 +5406,14 @@ GGML_CALL size_t ggml_row_size(enum ggml_type type, int64_t ne) {
             return nb256*(sizeof(block_q8_k_r16)/16) + (nbtail == 0 ? 0 : sizeof(float) + 32*nbtail);
         }
     }
+    if (type == GGML_TYPE_IQ4_NT) {
+        assert(ne % 128 == 0);
+        return GGML_PAD(4 + ne/128 + 2, 4) + ne/2;
+    }
+    if (type == GGML_TYPE_IQ3_NT) {
+        assert(ne % 128 == 0);
+        return GGML_PAD(4 + ne/128 + 2, 4) + 3*ne/8;
+    }
     if (type == GGML_TYPE_IQ3_KS_R16) {
         // 16-row bands: 16 f32 row scales + (ne/32) blocks of 204 B, padded so
         // that a band is a whole number of bytes per row (16*row_size == band).
@@ -5536,6 +5588,8 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_IQ5_KS_R4:     wtype = GGML_TYPE_IQ5_KS_R4;break;
         case GGML_FTYPE_MOSTLY_IQ5_KS_R16:    wtype = GGML_TYPE_IQ5_KS_R16;break;
         case GGML_FTYPE_MOSTLY_IQ4_KSS:       wtype = GGML_TYPE_IQ4_KSS;  break;
+        case GGML_FTYPE_MOSTLY_IQ4_NT:        wtype = GGML_TYPE_IQ4_NT;   break;
+        case GGML_FTYPE_MOSTLY_IQ3_NT:        wtype = GGML_TYPE_IQ3_NT;   break;
         case GGML_FTYPE_MOSTLY_IQ5_KS:        wtype = GGML_TYPE_IQ5_KS;   break;
         case GGML_FTYPE_MOSTLY_IQ2_K:         wtype = GGML_TYPE_IQ2_K;    break;
         case GGML_FTYPE_MOSTLY_IQ2_K_R4:      wtype = GGML_TYPE_IQ2_K_R4; break;
@@ -7306,6 +7360,32 @@ struct ggml_tensor * ggml_fused_mul_unary_inplace(
     return ggml_fused_mul_unary_impl(ctx, a, b, op, true);
 }
 
+struct ggml_tensor * ggml_add_exact_cols(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * res,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * cols,
+        struct ggml_tensor  * vals,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(res->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && cols->type == GGML_TYPE_I32);
+    GGML_ASSERT(vals->type == GGML_TYPE_BF16 || vals->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(cols) && ggml_is_contiguous(vals));
+    GGML_ASSERT(vals->ne[0] == res->ne[0] && vals->ne[1] == cols->ne[0] && vals->ne[2] == cols->ne[1]);
+    if (ids) {
+        GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == res->ne[1] && ids->ne[1] == res->ne[2] && x->ne[2] == res->ne[2]);
+    } else {
+        GGML_ASSERT(cols->ne[1] == 1 && x->ne[1] == res->ne[1] && x->ne[2] == res->ne[2] && x->ne[3] == res->ne[3]);
+    }
+    struct ggml_tensor * result = ggml_view_tensor(ctx, res);
+    result->op     = GGML_OP_ADD_EXACT_COLS;
+    result->src[0] = res;
+    result->src[1] = x;
+    result->src[2] = cols;
+    result->src[3] = vals;
+    result->src[4] = ids;
+    return result;
+}
+
 struct ggml_tensor * ggml_inkling2_clip(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -7325,6 +7405,24 @@ struct ggml_tensor * ggml_inkling2_clip(
     return result;
 }
 
+struct ggml_tensor * ggml_inkling2_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * qk,
+            float                 kq_scales) {
+    GGML_ASSERT(v->type == GGML_TYPE_F32 && qk->type == GGML_TYPE_F32);
+    GGML_ASSERT(v->ne[3] == 1 && qk->ne[3] == 1);
+    GGML_ASSERT(v->ne[2] == qk->ne[2]);
+    GGML_ASSERT(v->ne[1] == qk->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, v->ne[0], qk->ne[0], v->ne[2]);
+    result->op = GGML_OP_INKLING2_MIX;
+    result->src[0] = v;
+    result->src[1] = qk;
+    memcpy(result->op_params, &kq_scales, sizeof(kq_scales));
+
+    return result;
+}
 
 // ggml_div
 
@@ -8754,6 +8852,13 @@ struct ggml_tensor * ggml_moe_up_gate(
     return result;
 }
 
+enum { GGML_MOE_UP_GATE_NO_WRITE_EMPTY = 4 };
+
+void ggml_moe_up_gate_set_no_write_empty(struct ggml_tensor * dst) {
+    GGML_ASSERT(dst->op == GGML_OP_MOE_FUSED_UP_GATE);
+    ggml_set_op_params_i32(dst, GGML_MOE_UP_GATE_NO_WRITE_EMPTY, 1);
+}
+
 struct ggml_tensor * ggml_moe_up_gate_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * as_up,
@@ -8810,6 +8915,24 @@ struct ggml_tensor * ggml_moe_up_gate_ext(
     ggml_set_op_params_i32(result, 0, (int32_t) op);
 
     return result;
+}
+
+void ggml_moe_up_gate_set_exact_cols(
+            struct ggml_tensor  * op,
+            struct ggml_tensor  * cols_up,
+            struct ggml_tensor  * vals_up,
+            struct ggml_tensor  * cols_gate,
+            struct ggml_tensor  * vals_gate) {
+    GGML_ASSERT(op->op == GGML_OP_MOE_FUSED_UP_GATE);
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NT || op->src[0]->type == GGML_TYPE_IQ3_NT);
+    GGML_ASSERT(cols_up && vals_up && (!cols_gate) == (!op->src[1]) && (!vals_gate) == (!op->src[1]));
+    GGML_ASSERT(cols_up->type == GGML_TYPE_I32 && (vals_up->type == GGML_TYPE_BF16 || vals_up->type == GGML_TYPE_F32));
+    GGML_ASSERT(vals_up->ne[0] == op->src[0]->ne[1] && vals_up->ne[1] == cols_up->ne[0] && vals_up->ne[2] == op->src[0]->ne[2]);
+    GGML_ASSERT(!cols_gate || (cols_gate->ne[0] == cols_up->ne[0] && vals_gate->type == vals_up->type && ggml_are_same_shape(vals_gate, vals_up)));
+    op->src[6] = cols_up;
+    op->src[7] = vals_up;
+    op->src[8] = cols_gate;
+    op->src[9] = vals_gate;
 }
 
 struct ggml_tensor * ggml_fused_up_gate(
@@ -11618,16 +11741,18 @@ void ggml_flash_attn_ext_add_sinks(
 
 void ggml_flash_attn_ext_add_rel_bias(
         struct ggml_tensor * a,
-        struct ggml_tensor * table,
+        struct ggml_tensor * weight,
+        struct ggml_tensor * rs,
         struct ggml_tensor * pos_q,
         struct ggml_tensor * pos_k) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-    GGML_ASSERT(a->src[0]->ne[2] == table->ne[1]);
-    GGML_ASSERT(table->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->src[0]->ne[2] == rs->ne[1]);
+    GGML_ASSERT(weight->type == GGML_TYPE_F32 && rs->type == GGML_TYPE_F32);
 
-    a->src[6] = table;
+    a->src[6] = rs;
     a->src[7] = pos_q;
     a->src[8] = pos_k;
+    a->src[9] = weight;
 }
 
 // ggml_flash_attn_back
@@ -11828,6 +11953,40 @@ struct ggml_tensor * ggml_ssm_conv(
 
     return result;
 }
+
+struct ggml_tensor * ggml_ssm_conv_ink2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * delta,
+            float                 scale) {
+    GGML_ASSERT(s->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
+    if (delta) {
+        GGML_ASSERT(delta->type == GGML_TYPE_F32);
+    }
+    GGML_ASSERT(s->ne[2]*s->ne[3] == 1 && x->ne[2]*x->ne[3] == 1 && c->ne[2]*c->ne[3] == 1);
+
+    int d_conv  = c->ne[0];
+    int d_inner = c->ne[1];
+    int n_token = x->ne[1];
+
+    GGML_ASSERT(x->ne[0] == d_inner);
+    GGML_ASSERT(s->ne[1] == d_inner);
+    GGML_ASSERT(s->ne[0] == d_conv - 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_token);
+    result->src[0] = s;
+    result->src[1] = x;
+    result->src[2] = c;
+    result->src[3] = delta;
+    result->op = GGML_OP_INKLING2_CONV;
+
+    memcpy(result->op_params, &scale, sizeof(scale));
+
+    return result;
+}
+
 
 // ggml_ssm_scan
 
@@ -13603,6 +13762,57 @@ static void ggml_compute_forward_dup_f32(
     }
 }
 
+static void ggml_compute_forward_dup_i32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+
+    GGML_ASSERT(ggml_nelements(dst) == ggml_nelements(src0));
+    GGML_ASSERT(src0->type == GGML_TYPE_I32);
+
+    if (src0->type == dst->type) {
+        struct ggml_tensor local_src = *src0;
+        struct ggml_tensor local_dst = *dst;
+        local_src.type = GGML_TYPE_F32;
+        local_dst.type = GGML_TYPE_F32;
+        local_dst.src[0] = &local_src;
+        ggml_compute_forward_dup_f32(params, &local_dst);
+        return;
+    }
+
+    if (dst->type != GGML_TYPE_F32) {
+        GGML_ABORT("Fatal error");
+    }
+
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(dst)) {
+        GGML_ABORT("Fatal error");
+    }
+
+    int ith = params->ith;
+    int nth = params->nth;
+
+    int64_t nelem = ggml_nelements(src0);
+    int64_t nblock = (nelem + 255)/256;
+    int npt = (nblock + nth - 1)/nth;
+    int ib0 = ith*npt;
+    int ib1 = MIN(ib0 + npt, nblock);
+    size_t first = (size_t)ib0*256;
+    const int * x = (const int *)src0->data + first;
+    float * y = (float *)dst->data + first;
+    for (int ib = ib0; ib < ib1; ++ib) {
+        if (ib < nblock - 1) {
+            for (int j = 0; j < 256; ++j) y[j] = (float)x[j];
+        } else {
+            int n = MIN(256, nelem - first);
+            for (int j = 0; j < n; ++j) y[j] = (float)x[j];
+        }
+        x += 256;
+        y += 256;
+        first += 256;
+    }
+}
+
 static void ggml_compute_forward_dup_bytes(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -13907,6 +14117,10 @@ static void ggml_compute_forward_dup(
         case GGML_TYPE_F32:
             {
                 ggml_compute_forward_dup_f32(params, dst);
+            } break;
+        case GGML_TYPE_I32:
+            {
+                ggml_compute_forward_dup_i32(params, dst);
             } break;
         default:
             {
@@ -14465,6 +14679,8 @@ static void ggml_compute_forward_add(
         case GGML_TYPE_IQ5_KS_R4:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -15024,6 +15240,8 @@ static void ggml_compute_forward_add1(
         case GGML_TYPE_IQ5_KS_R4:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -15209,6 +15427,8 @@ static void ggml_compute_forward_acc(
         case GGML_TYPE_IQ5_KS_R4:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -15525,6 +15745,55 @@ static void ggml_compute_forward_fma(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+static inline float ggml_aec_val(const void * v, bool bf16, int64_t i) {
+    return bf16 ? GGML_BF16_TO_FP32(((const ggml_bf16_t *)v)[i]) : ((const float *)v)[i];
+}
+
+static void ggml_compute_forward_add_exact_cols(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * x    = dst->src[1];
+    const struct ggml_tensor * cols = dst->src[2];
+    const struct ggml_tensor * vals = dst->src[3];
+    const struct ggml_tensor * ids  = dst->src[4];
+    const int64_t nr = dst->ne[0];
+    const int     k  = (int)cols->ne[0];
+    const bool bf16  = vals->type == GGML_TYPE_BF16;
+    const int64_t nblk = (nr + 63)/64;
+    const int64_t ne1 = dst->ne[1], ne2 = dst->ne[2];
+    const int64_t nunit = nblk*ne1*ne2*dst->ne[3];
+    const int64_t u0 = nunit*params->ith/params->nth, u1 = nunit*(params->ith + 1)/params->nth;
+    const size_t vstride = ggml_row_size(vals->type, nr);
+    for (int64_t u = u0; u < u1; ) {
+        const int64_t c  = u/nblk;
+        const int64_t b0 = u - c*nblk, b1 = MIN(nblk, b0 + (u1 - u));
+        u += b1 - b0;
+        const int64_t r0 = b0*64, r1 = MIN(nr, b1*64);
+        const int64_t i1 = c % ne1, i2 = (c/ne1) % ne2, i3 = c/(ne1*ne2);
+        const int m = ids ? *(const int32_t *)((const char *)ids->data + i1*ids->nb[0] + i2*ids->nb[1]) : 0;
+        if (m < 0) continue;
+        const int64_t ix1 = ids ? i1 % x->ne[1] : i1;
+        const float   * xr = (const float *)((const char *)x->data + ix1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]);
+        const int32_t * cm = (const int32_t *)((const char *)cols->data + m*cols->nb[1]);
+        const char    * vm = (const char *)vals->data + m*vals->nb[2];
+        float * d = (float *)((char *)dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        if (k == 4 && bf16) {
+            const float x0 = xr[cm[0]], x1 = xr[cm[1]], x2 = xr[cm[2]], x3 = xr[cm[3]];
+            const uint16_t * v0 = (const uint16_t *)(vm + 0*vstride), * v1 = (const uint16_t *)(vm + 1*vstride);
+            const uint16_t * v2 = (const uint16_t *)(vm + 2*vstride), * v3 = (const uint16_t *)(vm + 3*vstride);
+            for (int64_t r = r0; r < r1; ++r) {
+                union { uint32_t u; float f; } a0 = {(uint32_t)v0[r] << 16}, a1 = {(uint32_t)v1[r] << 16},
+                                               a2 = {(uint32_t)v2[r] << 16}, a3 = {(uint32_t)v3[r] << 16};
+                d[r] += a0.f*x0 + a1.f*x1 + a2.f*x2 + a3.f*x3;
+            }
+        } else {
+            for (int j = 0; j < k; ++j) {
+                const float xj = xr[cm[j]];
+                const void * vj = vm + j*vstride;
+                for (int64_t r = r0; r < r1; ++r) d[r] += ggml_aec_val(vj, bf16, r)*xj;
+            }
+        }
     }
 }
 
@@ -19093,6 +19362,22 @@ static inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
     return a;
 }
 
+#if GGML_USE_IQK_MULMAT
+static bool ggml_nt_aec_fold(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_tensor * dst, const struct ggml_tensor * src1,
+        struct iqk_exact_cols * ec) {
+    if (!cgraph || node_n + 1 >= cgraph->n_nodes) return false;
+    const struct ggml_tensor * n = cgraph->nodes[node_n + 1];
+    if (n->op != GGML_OP_ADD_EXACT_COLS || n->src[0] != dst || n->src[1] != src1 || n->src[4] != NULL) return false;
+    const struct ggml_tensor * w = dst->src[0];
+    if ((w->type != GGML_TYPE_IQ4_NT && w->type != GGML_TYPE_IQ3_NT) || w->ne[2] != 1 || w->ne[3] != 1 ||
+        src1->ne[2] != 1 || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32) return false;
+    ec->x = (const float *)src1->data; ec->x_nb1 = src1->nb[1]; ec->x_nb2 = 0;
+    ec->cols = (const int32_t *)n->src[2]->data; ec->k = (int)n->src[2]->ne[0];
+    ec->vals = n->src[3]->data; ec->vals_nb1 = n->src[3]->nb[1]; ec->bf16 = n->src[3]->type == GGML_TYPE_BF16;
+    return true;
+}
+#endif
+
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -19144,7 +19429,7 @@ static int ggml_compute_forward_mul_mat(
                     ne02, ne03, ne12, ne13, nb02, nb03, nb12, nb13, nb2/sizeof(float), nb3/sizeof(float),
                     src0->type, src0->data, nb01,
                     src1->type, src1->data, nb11,
-                    (float *)dst->data, nb1/sizeof(float), ith, nth)) return node_n;
+                    (float *)dst->data, nb1/sizeof(float), ith, nth, NULL)) return node_n;
     }
 #endif
 
@@ -19210,13 +19495,23 @@ static int ggml_compute_forward_mul_mat(
 
     if (src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-        if (iqk_mul_mat_4d(ne01, ne11, ne00,
+        struct iqk_exact_cols ec;
+        const bool fold = ggml_nt_aec_fold(cgraph, node_n, dst, src1, &ec);
+        const bool done = iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, row_size*ne11, row_size*ne11*ne12,
                     nb2/sizeof(float), nb3/sizeof(float),
                     src0->type, src0->data, nb01,
                     vec_dot_type, wdata, row_size,
-                    (float *)dst->data, nb1/sizeof(float), ith, nth)) {
+                    (float *)dst->data, nb1/sizeof(float), ith, nth, fold ? &ec : NULL);
+        if (done) {
+            if (fold) ++node_n;
             if (!cgraph || type == GGML_TYPE_F8_E4M3_KS) return node_n;
+            struct ggml_tensor * aec[64];
+            int n_aec = 0;
+            if (node_n < cgraph->n_nodes - 1 && cgraph->nodes[node_n+1]->op == GGML_OP_ADD_EXACT_COLS &&
+                cgraph->nodes[node_n+1]->src[0] == dst && cgraph->nodes[node_n+1]->src[1] == src1) {
+                aec[n_aec++] = cgraph->nodes[++node_n];
+            }
             while (node_n < cgraph->n_nodes - 1 &&
                    cgraph->nodes[node_n+1]->op == GGML_OP_MUL_MAT &&
                    cgraph->nodes[node_n+1]->src[1] == src1 &&
@@ -19227,13 +19522,26 @@ static int ggml_compute_forward_mul_mat(
                 GGML_ASSERT(dst_next->type == GGML_TYPE_F32);
                 GGML_ASSERT(src0_next->ne[0] == ne00);
                 //if (ith == 0) printf("Fusing %s\n", src0_next->name);
-                if (!iqk_mul_mat_4d(src0_next->ne[1], ne11, ne00,
+                struct iqk_exact_cols ec_next;
+                const bool fold_next = ggml_nt_aec_fold(cgraph, node_n + 1, dst_next, src1, &ec_next);
+                const bool done_next = iqk_mul_mat_4d(src0_next->ne[1], ne11, ne00,
                     src0_next->ne[2], src0_next->ne[3], ne12, ne13, src0_next->nb[2], src0_next->nb[3], row_size*ne11, row_size*ne11*ne12,
                     dst_next->nb[2]/sizeof(float), dst_next->nb[3]/sizeof(float),
                     src0_next->type, src0_next->data, src0_next->nb[1],
                     vec_dot_type, wdata, row_size,
-                    (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth)) break;
+                    (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth, fold_next ? &ec_next : NULL);
+                if (!done_next) break;
                 ++node_n;
+                if (fold_next) ++node_n;
+                if (n_aec < (int)(sizeof(aec)/sizeof(aec[0])) && node_n < cgraph->n_nodes - 1 &&
+                    cgraph->nodes[node_n+1]->op == GGML_OP_ADD_EXACT_COLS &&
+                    cgraph->nodes[node_n+1]->src[0] == dst_next && cgraph->nodes[node_n+1]->src[1] == src1) {
+                    aec[n_aec++] = cgraph->nodes[++node_n];
+                }
+            }
+            if (n_aec > 0) {
+                ggml_barrier(params->shared);
+                for (int j = 0; j < n_aec; ++j) ggml_compute_forward_add_exact_cols(params, aec[j]);
             }
             return node_n;
         }
@@ -19333,6 +19641,40 @@ static int ggml_compute_forward_mul_mat(
     return node_n;
 }
 
+// Skip MoE row preparation when every selected expert ID is inactive.
+static bool ggml_compute_forward_moe_clear_empty(
+        const struct ggml_tensor * ids,
+              struct ggml_tensor * dst,
+        const int64_t n_as,
+        const int ith,
+        const int nth,
+        const bool clear_output) {
+    bool has_active_ids = false;
+    for (int64_t iid1 = 0; iid1 < ids->ne[1] && !has_active_ids; ++iid1) {
+        for (int id = 0; id < ids->ne[0]; ++id) {
+            const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+            if (i02 >= 0 && i02 < n_as) {
+                has_active_ids = true;
+                break;
+            }
+        }
+    }
+    if (has_active_ids) {
+        return false;
+    }
+
+    if (!clear_output) {
+        return true;
+    }
+
+    for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
+        for (int id = 0; id < ids->ne[0]; ++id) {
+            memset((char *) dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
+        }
+    }
+    return true;
+}
+
 // ggml_compute_forward_mul_mat_id
 
 static void ggml_compute_forward_mul_mat_id(
@@ -19377,6 +19719,12 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_moe_prefetch_kernel_hook(dst, ith);
     }
 
+    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
+
+    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth, true)) {
+        return;
+    }
+
     char * wdata_src1_end = (src1->type == vec_dot_type) ?
             (char *) params->wdata :
             (char *) params->wdata + GGML_PAD(ggml_row_size(vec_dot_type, src1->ne[0])*ggml_nrows(src1), sizeof(int64_t));
@@ -19416,7 +19764,6 @@ static void ggml_compute_forward_mul_mat_id(
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
 
-    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
     for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
         for (int id = 0; id < n_ids; ++id) {
             const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
@@ -19658,6 +20005,18 @@ IQK_MulMat_Not_Available:;
 }
 
 #if GGML_USE_IQK_MULMAT
+static void ggml_moe_nt_exact_cols(const struct ggml_tensor * dst, int a, struct iqk_exact_cols * up, struct iqk_exact_cols * gate) {
+    const struct ggml_tensor * x  = dst->src[2];
+    const struct ggml_tensor * cu = dst->src[6], * vu = dst->src[7];
+    const struct ggml_tensor * cg = dst->src[8] ? dst->src[8] : cu, * vg = dst->src[9] ? dst->src[9] : vu;
+    const size_t half = dst->src[1] ? 0 : (vu->ne[0]/2)*ggml_element_size(vu);
+    const int k = (int)cu->ne[0];
+    *gate = (struct iqk_exact_cols){ (const float *)x->data, x->nb[1], (const int32_t *)cg->data + (int64_t)a*k,
+        (const char *)vg->data + a*vg->nb[2], vg->nb[1], k, vg->type == GGML_TYPE_BF16, x->nb[2] };
+    *up   = (struct iqk_exact_cols){ (const float *)x->data, x->nb[1], (const int32_t *)cu->data + (int64_t)a*k,
+        (const char *)vu->data + a*vu->nb[2] + half, vu->nb[1], k, vu->type == GGML_TYPE_BF16, x->nb[2] };
+}
+
 static void ggml_compute_forward_mul_mat_id_up_gate(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -19707,6 +20066,12 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         ggml_moe_prefetch_kernel_hook(dst, ith);
     }
 
+    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
+    if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth,
+            dst->op_params[GGML_MOE_UP_GATE_NO_WRITE_EMPTY] == 0)) {
+        return;
+    }
+
     char * wdata_src1_end = (src1->type == vec_dot_type) ?
             (char *) params->wdata :
             (char *) params->wdata + GGML_PAD(ggml_row_size(vec_dot_type, src1->ne[0])*ggml_nrows(src1), sizeof(int64_t));
@@ -19749,7 +20114,6 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
 
-    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
     for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
         for (int id = 0; id < n_ids; ++id) {
             const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
@@ -19838,12 +20202,16 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
             }
         }
 
+        struct iqk_exact_cols nt_up, nt_gate;
+        const bool nt = dst->src[6] != NULL;
+        if (nt) ggml_moe_nt_exact_cols(dst, cur_a, &nt_up, &nt_gate);
         if (!iqk_moe_fused_up_gate(nr0_base, matrix_row_counts[cur_a], ne00, ne11, dst->op_params[0],
                             type, src0_1_cur, src0_2_cur, nb01,
                             vec_dot_type, (const char *)wdata_ug, row_size_ug,
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
-                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug)) GGML_ABORT("fatal error");
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug,
+                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) GGML_ABORT("fatal error");
 
         chunk_id_ug = atomic_fetch_add(&params->shared->current_chunk, 1);
     }
@@ -19888,12 +20256,16 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         const int64_t nr0 = src0_2 ? ne01 : ne01/2; // src0 rows
         const int64_t nr1 = cne1; // src1 rows
 
+        struct iqk_exact_cols nt_up, nt_gate;
+        const bool nt = dst->src[6] != NULL;
+        if (nt) ggml_moe_nt_exact_cols(dst, cur_a, &nt_up, &nt_gate);
         if (!iqk_moe_fused_up_gate(nr0, nr1, ne00, ne11, dst->op_params[0],
                             type, src0_1_cur, src0_2_cur, nb01,
                             vec_dot_type, (const char *)wdata, row_size,
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
-                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, ith, nth)) GGML_ABORT("fatal error");
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, ith, nth,
+                            nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) GGML_ABORT("fatal error");
 
     }
 #endif
@@ -19973,7 +20345,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
                          vec_dot_type, (const char *)wdata, row_size,
                          NULL, NULL,
                          (float *)dst->data, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, ith, nth)) GGML_ABORT("fatal error");
+                         NULL, limit, situ_beta, situ_beta_linear, ith, nth, NULL, NULL)) GGML_ABORT("fatal error");
 
 }
 #endif
@@ -20298,6 +20670,8 @@ static void ggml_compute_forward_out_prod(
         case GGML_TYPE_IQ5_KS_R4:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -20727,6 +21101,8 @@ static void ggml_compute_forward_set(
         case GGML_TYPE_IQ5_KS_R4:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -21137,6 +21513,8 @@ static void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ5_KS_R4:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -21770,6 +22148,88 @@ static void ggml_compute_forward_fused_softmax_small_gemm_f32(const struct ggml_
     }
 }
 
+static void ggml_compute_forward_inkling2_mix_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    struct ggml_tensor * src0 = dst->src[0];
+    struct ggml_tensor * src1 = dst->src[1];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
+
+    const float * fparams = (const float *)dst->op_params;
+    float scale = fparams[0];
+
+    int ith = params->ith;
+    int nth = params->nth;
+
+    GGML_ASSERT(src0->ne[0] % 32 == 0);
+    int64_t nelem = ggml_nelements(dst);
+    int nblocks = nelem / 32;
+    int npt = (nblocks + nth - 1)/nth;
+
+    int first = npt*ith;
+    int last  = MIN(first + npt, nblocks);
+
+    int nb00 = src0->ne[0] / 32;
+    int nq   = src1->ne[0];
+    int nk   = src0->ne[1];
+    float p[16];
+    GGML_ASSERT(nk <= (int) (sizeof(p) / sizeof(p[0])));
+
+    int stride_qk = src1->nb[1] / sizeof(float);
+    int stride_v  = src0->nb[1] / sizeof(float);
+
+    int last_iq = -1;
+    int last_it = -1;
+    float sum_d = 0.0f;
+    for (int ib = first; ib < last; ++ib) {
+        int it  = ib/(nb00*nq);
+        int iq  = (ib - it*nb00*nq)/nb00;
+        int ib0 = ib - it*nb00*nq - iq*nb00;
+
+        const float * v  = (const float *)((const char *)src0->data + it*src0->nb[2]) + 32*ib0;
+        const float * qk = (const float *)((const char *)src1->data + it*src1->nb[2]) + iq;
+        float * y = (float *)((char *)dst->data + it*dst->nb[2] + iq*dst->nb[1]) + 32*ib0;
+
+        if (iq != last_iq || it != last_it) {
+            float max = -INFINITY;
+            for (int j = 0; j < nk; ++j) {
+                p[j] = qk[j*stride_qk];
+                max = MAX(max, p[j]);
+            }
+            GGML_ASSERT(max > -INFINITY);
+            sum_d = 0.0f;
+            for (int j = 0; j < nk; ++j) {
+                p[j] = expf(scale*(p[j] - max));
+                sum_d += p[j];
+            }
+            last_iq = iq;
+            last_it = it;
+        }
+
+        for (int i = 0; i < 32; ++i) {
+            float sum_n = 0;
+            for (int j = 0; j < nk; ++j) {
+                sum_n += p[j] * v[i + j*stride_v];
+            }
+            y[i] = sum_n / sum_d;
+        }
+    }
+}
+
+static void ggml_compute_forward_inkling2_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+
+    switch (dst->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_inkling2_mix_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("Not implemented");
+            }
+    }
+}
+
 // ggml_compute_forward_soft_max_back
 
 static void ggml_compute_forward_soft_max_back_f32(
@@ -21943,6 +22403,7 @@ static void ggml_compute_forward_clamp(
         case GGML_TYPE_Q8_K_R8:
         case GGML_TYPE_Q8_0_R16:
         case GGML_TYPE_Q8_K_R16:
+        case GGML_TYPE_Q8_K128_R16:
         case GGML_TYPE_IQ3_KS_R16:
         case GGML_TYPE_Q8_KV_R8:
         case GGML_TYPE_Q8_KR8:
@@ -21976,6 +22437,8 @@ static void ggml_compute_forward_clamp(
         case GGML_TYPE_IQ5_KS_R4:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ2_K:
         case GGML_TYPE_IQ2_K_R4:
@@ -23770,6 +24233,8 @@ static inline float ggml_bicubic_interp(float p0, float p1, float p2, float p3, 
     return p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3;
 }
 
+#define GGML_UPSCALE_BILINEAR_TAP_SIZE (2*sizeof(int32_t) + sizeof(float))
+
 static void ggml_compute_forward_upscale_f32(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst) {
@@ -23798,11 +24263,13 @@ static void ggml_compute_forward_upscale_f32(
         sf1 = ne1 > 1 && ne01 > 1 ? (float)(ne1 - 1) / (ne01 - 1) : sf1;
     }
 
-    if (mode == GGML_SCALE_MODE_NEAREST || mode == GGML_SCALE_MODE_BILINEAR) {
+    if (mode == GGML_SCALE_MODE_NEAREST) {
         for (int64_t i3 = 0; i3 < ne3; i3++) {
-            const int64_t i03 = i3 / sf3;
+            const int64_t i03_raw = (int64_t) (i3 / sf3);
+            const int64_t i03 = GGML_CLAMP(i03_raw, 0, ne03 - 1);
             for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
-                const int64_t i02 = i2 / sf2;
+                const int64_t i02_raw = (int64_t) (i2 / sf2);
+                const int64_t i02 = GGML_CLAMP(i02_raw, 0, ne02 - 1);
                 for (int64_t i1 = 0; i1 < ne1; i1++) {
                     const int64_t i01 = i1 / sf1;
                     for (int64_t i0 = 0; i0 < ne0; i0++) {
@@ -23816,14 +24283,107 @@ static void ggml_compute_forward_upscale_f32(
                 }
             }
         }
+    } else if (mode == GGML_SCALE_MODE_BILINEAR) {
+        // horizontal taps depend only on i0: compute them once per thread
+        GGML_ASSERT(ne00 <= INT32_MAX);
+        const size_t tap_size = (size_t) ne0 * GGML_UPSCALE_BILINEAR_TAP_SIZE;
+        GGML_ASSERT(params->wdata != NULL);
+        GGML_ASSERT((size_t) ith * (tap_size + CACHE_LINE_SIZE) + tap_size <= params->wsize);
+
+        char * wbase = (char *) params->wdata + ith * (tap_size + CACHE_LINE_SIZE);
+        int32_t * x0s = (int32_t *) wbase;
+        int32_t * x1s = x0s + ne0;
+        float   * dxs = (float *) (x1s + ne0);
+
+        const float sf0i = 1.0f / sf0;
+        const float sf1i = 1.0f / sf1;
+
+        for (int64_t i0 = 0; i0 < ne0; i0++) {
+            const float x = ((float)i0 + pixel_offset) * sf0i - pixel_offset;
+            const int64_t x0_raw = (int64_t) floorf(x);
+            const int64_t x1_raw = x0_raw + 1;
+
+            const int64_t x0 = GGML_CLAMP(x0_raw, 0, ne00 - 1);
+            const int64_t x1 = GGML_CLAMP(x1_raw, 0, ne00 - 1);
+
+            float dx = x - (float)x0;
+            dx = GGML_CLAMP(dx, 0.0f, 1.0f);
+
+            x0s[i0] = (int32_t) x0;
+            x1s[i0] = (int32_t) x1;
+            dxs[i0] = dx;
+        }
+
+        const bool src_cont = src0->nb[0] == sizeof(float);
+        const bool dst_cont = dst->nb[0] == sizeof(float);
+
+        for (int64_t i3 = 0; i3 < ne3; i3++) {
+            const int64_t i03_raw = (int64_t) (i3 / sf3);
+            const int64_t i03 = GGML_CLAMP(i03_raw, 0, ne03 - 1);
+            for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
+                const int64_t i02_raw = (int64_t) (i2 / sf2);
+                const int64_t i02 = GGML_CLAMP(i02_raw, 0, ne02 - 1);
+
+                const char * src_plane = (const char *)src0->data + i02*nb02 + i03*nb03;
+                      char * dst_plane = (      char *)dst->data  + i2*nb2  + i3*nb3;
+
+                for (int64_t i1 = 0; i1 < ne1; i1++) {
+                    const float y = ((float)i1 + pixel_offset) * sf1i - pixel_offset;
+                    const int64_t y0_raw = (int64_t) floorf(y);
+                    const int64_t y1_raw = y0_raw + 1;
+
+                    const int64_t y0 = GGML_CLAMP(y0_raw, 0, ne01 - 1);
+                    const int64_t y1 = GGML_CLAMP(y1_raw, 0, ne01 - 1);
+
+                    float dy = y - (float)y0;
+                    dy = GGML_CLAMP(dy, 0.0f, 1.0f);
+
+                    const char * row0 = src_plane + y0*nb01;
+                    const char * row1 = src_plane + y1*nb01;
+                          char * orow = dst_plane + i1*nb1;
+
+                    if (src_cont && dst_cont) {
+                        const float * r0 = (const float *) row0;
+                        const float * r1 = (const float *) row1;
+                        float * d = (float *) orow;
+
+                        for (int64_t i0 = 0; i0 < ne0; i0++) {
+                            const float dx = dxs[i0];
+                            const float v00 = r0[x0s[i0]];
+                            const float v01 = r0[x1s[i0]];
+                            const float v10 = r1[x0s[i0]];
+                            const float v11 = r1[x1s[i0]];
+
+                            const float top = v00 + dx * (v01 - v00);
+                            const float bot = v10 + dx * (v11 - v10);
+                            d[i0] = top + dy * (bot - top);
+                        }
+                    } else {
+                        for (int64_t i0 = 0; i0 < ne0; i0++) {
+                            const float dx = dxs[i0];
+                            const float v00 = *(const float *)(row0 + (size_t) x0s[i0]*nb00);
+                            const float v01 = *(const float *)(row0 + (size_t) x1s[i0]*nb00);
+                            const float v10 = *(const float *)(row1 + (size_t) x0s[i0]*nb00);
+                            const float v11 = *(const float *)(row1 + (size_t) x1s[i0]*nb00);
+
+                            const float top = v00 + dx * (v01 - v00);
+                            const float bot = v10 + dx * (v11 - v10);
+                            *(float *)(orow + i0*nb0) = top + dy * (bot - top);
+                        }
+                    }
+                }
+            }
+        }
     } else if (mode == GGML_SCALE_MODE_BICUBIC) {
         // https://en.wikipedia.org/wiki/Bicubic_interpolation#Bicubic_convolution_algorithm
         const float a = -0.75f; // use alpha = -0.75 (same as PyTorch)
 
         for (int64_t i3 = 0; i3 < ne3; i3++) {
-            const int64_t i03 = i3 / sf3;
+            const int64_t i03_raw = (int64_t) (i3 / sf3);
+            const int64_t i03 = GGML_CLAMP(i03_raw, 0, ne03 - 1);
             for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
-                const int64_t i02 = i2 / sf2;
+                const int64_t i02_raw = (int64_t) (i2 / sf2);
+                const int64_t i02 = GGML_CLAMP(i02_raw, 0, ne02 - 1);
                 for (int64_t i1 = 0; i1 < ne1; i1++) {
                     const float y = ((float)i1 + pixel_offset) / sf1 - pixel_offset;
                     const int64_t y0 = (int64_t)floorf(y);
@@ -24243,6 +24803,16 @@ static inline const float * ggml_flash_attn_f32_row(
     return scratch;
 }
 
+static inline float ggml_flash_attn_rel_bias_dot(const struct ggml_tensor * rs, const char * row,
+        const struct ggml_tensor * weight, int distance) {
+    const char * w = (const char *) weight->data + distance*weight->nb[1];
+    float sum = 0.0f;
+    for (int d = 0; d < rs->ne[0]; ++d) {
+        sum += *(const float *)(row + d*rs->nb[0]) * *(const float *)(w + d*weight->nb[0]);
+    }
+    return sum;
+}
+
 #ifdef _MSC_VER
 static __forceinline
 #else
@@ -24251,7 +24821,7 @@ static inline __attribute__((always_inline))
 void ggml_compute_forward_flash_attn_ext_f16(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst,
-        const struct ggml_tensor * table) {
+        const struct ggml_tensor * rs) {
 
     const struct ggml_tensor * q     = dst->src[0];
     const struct ggml_tensor * k     = dst->src[1];
@@ -24396,8 +24966,10 @@ void ggml_compute_forward_flash_attn_ext_f16(
     ggml_vec_dot_t    const kq_vec_dot     = type_traits[k->type].vec_dot;
     ggml_to_float_t   const v_to_float     = type_traits[v->type].to_float;
 
-    const bool f16_acc = !table && v->type == GGML_TYPE_F16;
-    if (table) {
+    const struct ggml_tensor * weight = dst->src[9];
+    const uint32_t last = rs ? weight->ne[1] - 1 : 0;
+    const bool f16_acc = !rs && v->type == GGML_TYPE_F16;
+    if (rs) {
         GGML_ASSERT(q->type == GGML_TYPE_F32 || type_traits[q->type].to_float);
         GGML_ASSERT(k->type == GGML_TYPE_F32 || type_traits[k->type].to_float);
     } else {
@@ -24432,8 +25004,9 @@ void ggml_compute_forward_flash_attn_ext_f16(
         }
 
         const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1]) : NULL;
-        const char * bias = table ? (const char *) table->data + h*table->nb[1] + iq1*table->nb[2] : NULL;
-        const int32_t pos_q = table ? ggml_get_i32_1d(dst->src[7], iq1) : 0;
+        const char * rs_row = rs ? (const char *) rs->data + h*rs->nb[1] + iq1*rs->nb[2] : NULL;
+        const int32_t pos_q = rs ? ggml_get_i32_1d(dst->src[7], iq1) : 0;
+        const float tail = rs ? ggml_flash_attn_rel_bias_dot(rs, rs_row, weight, last) : 0.0f;
         // without a mask, src[5] lists the K rows of this query
         const int32_t * kv_idx = !mask && dst->src[5] ? (const int32_t *)((char *) dst->src[5]->data + iq1*dst->src[5]->nb[1]) : NULL;
         const int64_t n_kv = kv_idx ? dst->src[5]->ne[0] : nek1;
@@ -24447,7 +25020,7 @@ void ggml_compute_forward_flash_attn_ext_f16(
         const int iv2 = iq2 / rv2;
 
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
-        if (table) {
+        if (rs) {
             pq = ggml_flash_attn_f32_row(q, pq, Q_q, Dk);
         } else {
             q_to_vec_dot(pq, Q_q, Dk);
@@ -24469,7 +25042,7 @@ void ggml_compute_forward_flash_attn_ext_f16(
             float s; // KQ value
 
             const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
-            if (table) {
+            if (rs) {
                 const float * key = ggml_flash_attn_f32_row(k, k_data, V32, Dk);
                 ggml_vec_dot_f32(Dk, &s, 0, key, 0, pq, 0, 1);
             } else {
@@ -24477,12 +25050,11 @@ void ggml_compute_forward_flash_attn_ext_f16(
             }
 
             s = softcap == 0.0f ? s*scale + mv : softcap*tanhf(s*scale) + mv; // scale KQ value and apply mask
-            if (table) {
+            if (rs) {
                 const struct ggml_tensor * positions = dst->src[8];
                 const int32_t pos_k = *(const int32_t *)((const char *) positions->data + ic*positions->nb[0]);
-                const uint32_t last = table->ne[0] - 1;
-                const uint32_t distance = pos_q >= pos_k ? MIN((uint32_t) pos_q - (uint32_t) pos_k, last) : last;
-                s += *(const float *)(bias + distance*table->nb[0]);
+                const uint32_t delta = (uint32_t) pos_q - (uint32_t) pos_k;
+                s += pos_q >= pos_k && delta < last ? ggml_flash_attn_rel_bias_dot(rs, rs_row, weight, delta) : tail;
             }
 
             const float Mold = M;
@@ -24521,7 +25093,7 @@ void ggml_compute_forward_flash_attn_ext_f16(
                 }
 
                 const float * values = V32;
-                if (table) {
+                if (rs) {
                     values = ggml_flash_attn_f32_row(v, v_data, V32, Dv);
                 } else {
                     v_to_float(v_data, V32, Dv);
@@ -25226,6 +25798,100 @@ static int ggml_compute_forward_ssm_conv(const struct ggml_compute_params * para
                     return ggml_compute_forward_ssm_conv_m2_f32(params, dst, node, cgraph);
                 }
                 return ggml_compute_forward_ssm_conv_f32(params, dst, node, cgraph);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+static void ggml_compute_forward_inkling2_conv_f32(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0]; // state
+    const struct ggml_tensor * src1 = dst->src[1]; // x
+    const struct ggml_tensor * src2 = dst->src[2]; // kernel
+    const struct ggml_tensor * src3 = dst->src[3]; // kernel
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int nc  = src2->ne[0]; // d_conv
+    const int nr  = src2->ne[1]; // d_inner
+    const int n_t = src1->ne[1];
+
+    float scale;
+    memcpy(&scale, dst->op_params, sizeof(scale));
+
+    int head_size = 0;
+    size_t nba = 0;
+    if (src3) {
+        GGML_ASSERT(src3->ne[0] % nc == 0);
+        int n_head = src3->ne[0] / nc;
+        GGML_ASSERT(nr % n_head == 0);
+        head_size = nr / n_head;
+        nba = src3->nb[1] / sizeof(float);
+    }
+
+    int zeros = dst->op_params[1];
+
+    GGML_ASSERT(nr % 16 == 0);
+    GGML_ASSERT(nc <= 16);
+    int nr16 = nr/16;
+    int npt  = (nr16 + nth - 1)/nth;
+    int first = 16*npt*ith;
+    int last  = MIN(first + 16*npt, nr);
+    size_t nby = dst->nb[1]/sizeof(float);
+    size_t nbx = src1->nb[1]/sizeof(float);
+
+    float aux[16];
+    for (int ir = first; ir < last; ++ir) {
+        const float * x = (const float *)((const char *)src1->data + src1->nb[0]*ir);
+        const float * c = (const float *)((const char *)src2->data + src2->nb[1]*ir);
+        float * y = (float *)((char *)dst->data + ir*dst->nb[0]);
+        float * s = (float *)((char *)src0->data + ir*src0->nb[1]);
+        if (zeros) {
+            for (int j = 1; j < nc; ++j) aux[j] = 0.0f;
+        } else {
+            for (int j = 1; j < nc; ++j) aux[j] = s[j-1];
+        }
+        if (src3) {
+            int ia = ir / head_size;
+            const float * a = (const float *)src3->data + ia * nc;
+            for (int it = 0; it < n_t; ++it) {
+                float sum = (c[nc-1] + a[0])*x[0];
+                for (int j = 0; j < nc-1; ++j) {
+                    aux[j] = aux[j+1];
+                    sum += aux[j]*(c[j] + a[nc - 1 - j]);
+                }
+                aux[nc-1] = x[0];
+                y[0] = scale*(sum + x[0]);
+                y += nby;
+                x += nbx;
+                a += nba;
+            }
+        } else {
+            for (int it = 0; it < n_t; ++it) {
+                float sum = c[nc-1]*x[0];
+                for (int j = 0; j < nc-1; ++j) {
+                    aux[j] = aux[j+1];
+                    sum += aux[j]*c[j];
+                }
+                aux[nc-1] = x[0];
+                y[0] = scale*(sum + x[0]);
+                y += nby;
+                x += nbx;
+            }
+        }
+        for (int j = 1; j < nc; ++j) s[j-1] = aux[j];
+    }
+}
+
+static void ggml_compute_forward_inkling2_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_inkling2_conv_f32(params, dst);
             } break;
         default:
             {
@@ -28283,6 +28949,14 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             {
                 ggml_compute_forward_inkling2_clip(params, tensor);
             } break;
+        case GGML_OP_INKLING2_MIX:
+            {
+                ggml_compute_forward_inkling2_mix(params, tensor);
+            } break;
+        case GGML_OP_ADD_EXACT_COLS:
+            {
+                ggml_compute_forward_add_exact_cols(params, tensor);
+            } break;
         case GGML_OP_FUSED_MUL_UNARY:
             {
                 ggml_compute_forward_fused_mul_unary(params, tensor);
@@ -28656,6 +29330,10 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
         case GGML_OP_SSM_CONV:
             {
                 i = ggml_compute_forward_ssm_conv(params, tensor, i, cgraph);
+            } break;
+        case GGML_OP_INKLING2_CONV:
+            {
+                ggml_compute_forward_inkling2_conv(params, tensor);
             } break;
         case GGML_OP_SSM_SCAN:
             {
@@ -29171,6 +29849,11 @@ static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_tensor 
                 GGML_ABORT("Fatal error");
             } break;
         case GGML_OP_INKLING2_CLIP:
+        case GGML_OP_ADD_EXACT_COLS:
+            {
+                GGML_ABORT("Fatal error");
+            } break;
+        case GGML_OP_INKLING2_MIX:
             {
                 GGML_ABORT("Fatal error");
             } break;
@@ -29874,6 +30557,7 @@ static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_tensor 
                 GGML_ABORT("fatal error"); // not supported
             }
         case GGML_OP_SSM_CONV:
+        case GGML_OP_INKLING2_CONV:
         case GGML_OP_SSM_SCAN:
             {
                 GGML_ABORT("fatal error"); // TODO: not implemented
@@ -30570,6 +31254,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL:
         case GGML_OP_FMA:
         case GGML_OP_INKLING2_CLIP:
+        case GGML_OP_INKLING2_MIX:
+        case GGML_OP_ADD_EXACT_COLS:
         case GGML_OP_FUSED_MUL_UNARY:
         case GGML_OP_MULTI_ADD_UNARY:
         case GGML_OP_DIV:
@@ -30668,6 +31354,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
+        case GGML_OP_INKLING2_CONV:
         case GGML_OP_SSM_SCAN:
             {
                 n_tasks = n_threads;
@@ -30895,6 +31582,14 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
             case GGML_OP_CONV_2D:
                 {
                     cur = 16 * 1024 * 1024; //GGML_IM2COL_WORK_SIZE;
+                } break;
+            case GGML_OP_UPSCALE:
+                {
+                    const int32_t mode = ((const int32_t *) node->op_params)[0] & 0xFF;
+                    if (mode == GGML_SCALE_MODE_BILINEAR) {
+                        const size_t tap_size = node->ne[0] * GGML_UPSCALE_BILINEAR_TAP_SIZE;
+                        cur = (tap_size + CACHE_LINE_SIZE) * n_tasks;
+                    }
                 } break;
             case GGML_OP_FLASH_ATTN_EXT:
                 {
@@ -32938,6 +33633,8 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_IQ4_KS_R16:result = quantize_iq4_ks_r16(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ5_KS_R4:result = quantize_iq5_ks_r4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ5_KS_R16:result = quantize_iq5_ks_r16(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
+        case GGML_TYPE_IQ4_NT:  result = quantize_iq4_nt (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
+        case GGML_TYPE_IQ3_NT:  result = quantize_iq3_nt (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ4_KSS: result = quantize_iq4_kss(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ5_KS:  result = quantize_iq5_ks (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_IQ2_K:   result = quantize_iq2_k  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;

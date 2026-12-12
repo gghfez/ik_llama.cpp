@@ -64,6 +64,15 @@ void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type
         case GGML_TYPE_IQ3_S:
             mul_mat_q_case<GGML_TYPE_IQ3_S>(ctx, args, stream);
             break;
+        case GGML_TYPE_IQ3_S_R4:
+            mul_mat_q_case<GGML_TYPE_IQ3_S_R4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ2_S_R4:
+            mul_mat_q_case<GGML_TYPE_IQ2_S_R4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ3_XXS_R4:
+            mul_mat_q_case<GGML_TYPE_IQ3_XXS_R4>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ1_S:
             mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, args, stream);
             break;
@@ -79,6 +88,9 @@ void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type
         case GGML_TYPE_MXFP4:
             mul_mat_q_case<GGML_TYPE_MXFP4>(ctx, args, stream);
             break;
+        case GGML_TYPE_MXFP4_R8:
+            mul_mat_q_case<GGML_TYPE_MXFP4_R8>(ctx, args, stream);
+            break;
         case GGML_TYPE_NVFP4_KS:
             mul_mat_q_case<GGML_TYPE_NVFP4_KS>(ctx, args, stream);
             break;
@@ -93,6 +105,12 @@ void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type
             break;
         case GGML_TYPE_IQ4_KSS:
             mul_mat_q_case<GGML_TYPE_IQ4_KSS>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ4_NT:
+            mul_mat_q_case<GGML_TYPE_IQ4_NT>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ3_NT:
+            mul_mat_q_case<GGML_TYPE_IQ3_NT>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ4_KS:
             mul_mat_q_case<GGML_TYPE_IQ4_KS>(ctx, args, stream);
@@ -147,6 +165,9 @@ void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type
             break;
         case GGML_TYPE_IQ3_K_R4:
             mul_mat_q_case<GGML_TYPE_IQ3_K_R4>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q3_K_R4:
+            mul_mat_q_case<GGML_TYPE_Q3_K_R4>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ4_K_R4:
             mul_mat_q_case<GGML_TYPE_IQ4_K_R4>(ctx, args, stream);
@@ -231,6 +252,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11) {
         case GGML_TYPE_IQ5_K:
         case GGML_TYPE_IQ6_K:
         case GGML_TYPE_IQ3_K_R4:
+        case GGML_TYPE_Q3_K_R4:
         case GGML_TYPE_IQ4_K_R4:
         case GGML_TYPE_IQ5_K_R4:
         case GGML_TYPE_Q4_0:
@@ -246,16 +268,22 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11) {
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_IQ2_S_R4:
+        case GGML_TYPE_IQ3_XXS_R4:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_S_R4:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_MXFP4_R8:
         case GGML_TYPE_NVFP4_KS:
         case GGML_TYPE_IQ2_KL:
         case GGML_TYPE_IQ3_KS:
         case GGML_TYPE_IQ3_KS_R16:
         case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ4_KS:
         case GGML_TYPE_IQ4_KS_R4:
         case GGML_TYPE_IQ4_KS_R16:
