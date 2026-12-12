@@ -5523,9 +5523,9 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
         if (loader.has_vision) {
             ctx_vision = new clip_ctx(ctx_params);
             loader.load_hparams(ctx_vision->model, CLIP_MODALITY_VISION);
-            if (ctx_vision->model.proj_type == PROJECTOR_TYPE_MIMOVL && ctx_vision->flash_attn_type == CLIP_FLASH_ATTN_TYPE_DISABLED
-                    && std::getenv("MTMD_MIMOVL_NO_FA") == nullptr) {
-                ctx_vision->flash_attn_type = CLIP_FLASH_ATTN_TYPE_AUTO;
+            if (ctx_vision->flash_attn_type == CLIP_FLASH_ATTN_TYPE_AUTO
+                    && (ctx_vision->model.proj_type != PROJECTOR_TYPE_MIMOVL || std::getenv("MTMD_MIMOVL_NO_FA") != nullptr)) {
+                ctx_vision->flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
             }
             loader.load_tensors(*ctx_vision);
             loader.warmup(*ctx_vision);
@@ -5538,10 +5538,9 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
             try {
                 ctx_audio = new clip_ctx(ctx_params);
                 loader.load_hparams(ctx_audio->model, CLIP_MODALITY_AUDIO);
-                if (ctx_audio->model.proj_type == PROJECTOR_TYPE_MIMO_AUDIO && ctx_audio->flash_attn_type == CLIP_FLASH_ATTN_TYPE_DISABLED
-                        && std::getenv("MTMD_MIMO_AUDIO_NO_FA") == nullptr) {
-                    // attention over every frame of the clip (up to 15k positions): probe for flash attn
-                    ctx_audio->flash_attn_type = CLIP_FLASH_ATTN_TYPE_AUTO;
+                if (ctx_audio->flash_attn_type == CLIP_FLASH_ATTN_TYPE_AUTO
+                        && (ctx_audio->model.proj_type != PROJECTOR_TYPE_MIMO_AUDIO || std::getenv("MTMD_MIMO_AUDIO_NO_FA") != nullptr)) {
+                    ctx_audio->flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
                 }
                 loader.load_tensors(*ctx_audio);
                 loader.warmup(*ctx_audio);

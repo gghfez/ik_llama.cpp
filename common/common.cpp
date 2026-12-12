@@ -6013,7 +6013,7 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "scheduler_async: %s # default: false\n", params.scheduler_async ? "true" : "false");
     fprintf(stream, "ser: %d,%g # default: -1,0\n", params.min_experts, params.thresh_experts);
     fprintf(stream, "temp: %f # default: 0.8\n", sparams.temp);
-    fprintf(stream, "mtmd_flash_attn: %s # default: false\n", params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "true" : params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "false" : "auto");
+    fprintf(stream, "mtmd_flash_attn: %s # default: auto\n", params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "true" : params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "false" : "auto");
 
     const std::vector<float> tensor_split_vector(params.tensor_split, params.tensor_split + llama_max_devices());
     yaml_dump_vector_float(stream, "tensor_split", tensor_split_vector);
