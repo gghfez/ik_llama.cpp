@@ -1,7 +1,14 @@
 #include "server-common.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <filesystem>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using raw_buffer = std::vector<uint8_t>;
 
@@ -180,6 +187,137 @@ const char * get_media_marker() {
         return std::string("<__media_") + random_string() + "__>";
     }();
     return marker.c_str();
+}
+
+#ifndef _WIN32
+static std::string shell_quote(const std::string & s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out += c;
+        }
+    }
+    return out + "'";
+}
+
+static bool pclose_ok(FILE * f) {
+    const int status = pclose(f);
+    return status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool ppm_read_int(FILE * f, int & out) {
+    int c = fgetc(f);
+    while (c != EOF && isspace(c)) {
+        c = fgetc(f);
+    }
+    if (c == EOF || !isdigit(c)) {
+        return false;
+    }
+    out = 0;
+    while (c != EOF && isdigit(c)) {
+        out = out * 10 + (c - '0');
+        c = fgetc(f);
+    }
+    return c != EOF && isspace(c);
+}
+#endif
+
+bool server_video_supported() {
+#ifdef _WIN32
+    return false;
+#else
+    static const bool supported = []() {
+        FILE * f = popen("ffmpeg -nostdin -version >/dev/null 2>&1", "r");
+        const bool ok = f && pclose_ok(f);
+        if (!ok) {
+            LOG_WARNING("ffmpeg not found in PATH, video input is disabled", {});
+        }
+        return ok;
+    }();
+    return supported;
+#endif
+}
+
+static std::string video_to_frames(const raw_buffer & video, std::vector<raw_buffer> & out_files) {
+#ifdef _WIN32
+    GGML_UNUSED(video);
+    GGML_UNUSED(out_files);
+    throw std::runtime_error("video input is not supported on Windows");
+#else
+    constexpr float   fps                   = 4.0f;
+    constexpr int64_t timestamp_interval_ms = 5000;
+
+    std::string path = (std::filesystem::temp_directory_path() / "ik_llama_video_XXXXXX").string();
+    const int fd = mkstemp(path.data());
+    if (fd < 0) {
+        throw std::runtime_error("failed to create a temporary file for the video");
+    }
+    struct unlink_on_exit {
+        std::string path;
+        ~unlink_on_exit() { unlink(path.c_str()); }
+    } cleanup{path};
+
+    const bool written = write(fd, video.data(), video.size()) == (ssize_t) video.size();
+    close(fd);
+    if (!written) {
+        throw std::runtime_error("failed to write the video to a temporary file");
+    }
+
+    const std::string cmd = "ffmpeg -nostdin -v error -i " + shell_quote(path) +
+        " -an -sn -vf 'fps=" + std::to_string(fps) + ",scale=iw*sar:ih,setsar=1'"
+        " -f image2pipe -c:v ppm -pix_fmt rgb24 -";
+    FILE * f = popen(cmd.c_str(), "r");
+    if (!f) {
+        throw std::runtime_error("failed to run ffmpeg");
+    }
+
+    std::string text = "Video:";
+    const char * marker = get_media_marker();
+    int64_t next_timestamp_ms = 0;
+    size_t n_frames = 0;
+    bool truncated = false;
+    while (true) {
+        int c0 = fgetc(f);
+        if (c0 == EOF) {
+            break;
+        }
+        int w = 0, h = 0, maxval = 0;
+        if (c0 != 'P' || fgetc(f) != '6' || !ppm_read_int(f, w) || !ppm_read_int(f, h) || !ppm_read_int(f, maxval)
+                || w <= 0 || h <= 0 || maxval != 255) {
+            truncated = true;
+            break;
+        }
+        const std::string header = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+        const size_t n_pixels = (size_t) w * h * 3;
+        raw_buffer frame(header.begin(), header.end());
+        frame.resize(header.size() + n_pixels);
+        if (fread(frame.data() + header.size(), 1, n_pixels, f) != n_pixels) {
+            truncated = true;
+            break;
+        }
+        out_files.push_back(std::move(frame));
+        text += marker;
+
+        const float elapsed_ms = (float) n_frames / fps * 1000.0f;
+        if (elapsed_ms >= next_timestamp_ms) {
+            const float elapsed_s = elapsed_ms / 1000.0f;
+            const int   minutes   = (int) (elapsed_s / 60);
+            char buf[32];
+            snprintf(buf, sizeof(buf), "[%dm%.2fs]", minutes, elapsed_s - minutes * 60.0f);
+            text += buf;
+            next_timestamp_ms += timestamp_interval_ms;
+        }
+        n_frames++;
+    }
+    const bool ok = pclose_ok(f);
+    if (!ok || truncated || n_frames == 0) {
+        throw std::runtime_error("failed to decode the video with ffmpeg");
+    }
+    LOG_INFO("decoded video", { {"n_frames", n_frames}, {"fps", fps} });
+    return text;
+#endif
 }
 
 //
@@ -1048,6 +1186,29 @@ json oaicompat_chat_params_parse(
                 p["type"] = "media_marker";
                 p["text"] = get_media_marker();
                 p.erase("input_audio");
+
+            }
+            else if (type == "input_video" || type == "video_url") {
+                if (!opt.allow_video) {
+                    throw std::runtime_error("video input is not supported - hint: it needs a vision mmproj and ffmpeg in PATH");
+                }
+
+                json input_video = json_value(p, type, json::object());
+                std::string data = json_value(input_video, "data", json_value(input_video, "url", std::string()));
+                if (string_starts_with(data, "data:")) {
+                    const size_t comma = data.find(',');
+                    if (comma == std::string::npos || !string_starts_with(data, "data:video/")
+                            || !string_ends_with(data.substr(0, comma), "base64")) {
+                        throw std::runtime_error("video data URL must be data:video/...;base64,...");
+                    }
+                    data = data.substr(comma + 1);
+                } else if (string_starts_with(data, "http")) {
+                    throw std::runtime_error("remote video URLs are not supported");
+                }
+
+                p["type"] = "media_marker";
+                p["text"] = video_to_frames(base64_decode(data), out_files);
+                p.erase(type);
 
             }
             else if (type != "text") {

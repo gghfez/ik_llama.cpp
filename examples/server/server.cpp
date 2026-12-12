@@ -1162,6 +1162,7 @@ int main(int argc, char ** argv) {
             { "modalities",                  json {
                 {"vision", ctx_server.chat_params.allow_image},
                 {"audio",  ctx_server.chat_params.allow_audio},
+                {"video",  ctx_server.chat_params.allow_video},
             } },
             { "media_marker",                get_media_marker() },
             { "n_ctx",                       ctx_server.n_ctx },
@@ -1193,6 +1194,7 @@ int main(int argc, char ** argv) {
             { "modalities",                  json {
                 {"vision", ctx_server.chat_params.allow_image},
                 {"audio",  ctx_server.chat_params.allow_audio},
+                {"video",  ctx_server.chat_params.allow_video},
             } },
             { "media_marker",                get_media_marker() },
              { "n_ctx",                       ctx_server.n_ctx }

@@ -198,6 +198,8 @@ std::string gen_tool_call_id();
 // get a random marker; note: each time the server restarts, the marker will be different
 const char * get_media_marker();
 
+bool server_video_supported();
+
 //
 // other common utils
 //
@@ -334,6 +336,7 @@ struct server_chat_params {
     common_chat_templates_ptr  tmpls;
     bool allow_image;
     bool allow_audio;
+    bool allow_video;
     bool enable_thinking = true;
     bool parallel_tool_calls = false;
     int  reasoning_budget = -1;
