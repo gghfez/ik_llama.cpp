@@ -449,6 +449,10 @@ public:
     bool has_mtmd_data() {
        return !map_idx_to_media.empty();
     }
+
+    const std::map<size_t, mtmd::input_chunk_ptr> & media_chunks() const {
+        return map_idx_to_media;
+    }
     // for debugging
     std::string str() const;
 

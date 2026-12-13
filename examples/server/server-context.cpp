@@ -3786,6 +3786,25 @@ void server_context::send_final_response(server_slot& slot) {
     }
     if (slot.params.jlens_prompt && !slot.jlens_prompt_probs.empty()) {
         res->data["jlens_prompt_probabilities"] = jlens_prompt_to_json(ctx, slot.jlens_prompt_probs);
+        json media = json::array();
+        for (const auto & [idx, chunk] : slot.prompt_tokens.media_chunks()) {
+            json m = {
+                {"pos",      idx},
+                {"n_tokens", mtmd_input_chunk_get_n_tokens(chunk.get())},
+            };
+            if (mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                const auto * image_tokens = mtmd_input_chunk_get_tokens_image(chunk.get());
+                m["type"] = "image";
+                m["nx"]   = mtmd_image_tokens_get_nx(image_tokens);
+                m["ny"]   = mtmd_image_tokens_get_ny(image_tokens);
+            } else {
+                m["type"] = "audio";
+            }
+            media.push_back(std::move(m));
+        }
+        if (!media.empty()) {
+            res->data["jlens_media"] = std::move(media);
+        }
     }
 
     if (slot.oaicompat) {

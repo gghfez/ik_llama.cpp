@@ -687,6 +687,14 @@ struct mtmd_tokenizer {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
                     image_tokens->ny = 1;
+                    if (batch_f32.entries.size() == 1) {
+                        const size_t gx = clip_n_output_tokens_x(ctx->ctx_v, batch_f32.entries[0].get());
+                        const size_t gy = clip_n_output_tokens_y(ctx->ctx_v, batch_f32.entries[0].get());
+                        if (gx * gy == n_tokens) {
+                            image_tokens->nx = gx;
+                            image_tokens->ny = gy;
+                        }
+                    }
                 }
                 image_tokens->batch_f32 = std::move(batch_f32);
                 image_tokens->id = bitmap->id; // optional
