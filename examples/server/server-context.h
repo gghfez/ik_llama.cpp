@@ -150,6 +150,7 @@ struct server_slot {
     std::vector<int32_t> i_batch_dft;
 
     std::vector<completion_token_output> generated_token_probs;
+    std::vector<llama_token> generated_tokens;
 
     // Jacobian-lens readouts at prompt positions, accumulated as the prompt is decoded.
     std::vector<jlens_prompt_output> jlens_prompt_probs;
