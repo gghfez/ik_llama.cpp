@@ -283,6 +283,10 @@ struct mtmd_context {
             img_beg = "<|vision_start|>";
             img_end = "<|vision_end|>";
 
+        } else if (proj == PROJECTOR_TYPE_MUSE_GLIMMER) {
+            img_beg = "<|image_start|>";
+            img_end = "<|image_end|>";
+
         } else if (proj == PROJECTOR_TYPE_MINIMAX_M3_VL) {
             // ]<]start of image[>[ ... (image embeddings) ... ]<]end of image[>[
             img_beg = "]<]start of image[>[";

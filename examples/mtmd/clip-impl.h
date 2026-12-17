@@ -228,6 +228,7 @@ enum projector_type {
     PROJECTOR_TYPE_MIMOVL,
     PROJECTOR_TYPE_MIMO_AUDIO,
     PROJECTOR_TYPE_INKLING2V,
+    PROJECTOR_TYPE_MUSE_GLIMMER,
     PROJECTOR_TYPE_UNKNOWN,
 
 };
@@ -268,6 +269,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MIMOVL,    "mimovl"},
     { PROJECTOR_TYPE_MIMO_AUDIO,"mimo_audio"},
     { PROJECTOR_TYPE_INKLING2V,  "inkling2v"},
+    { PROJECTOR_TYPE_MUSE_GLIMMER, "muse-glimmer"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {
