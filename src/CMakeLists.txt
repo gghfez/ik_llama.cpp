@@ -145,6 +145,7 @@ add_library(llama
             graphs/build_openai.cpp
             graphs/build_bailingmoe2.cpp
             graphs/build_bailingmoe3.cpp
+            graphs/build_kimi_k3.cpp
             graphs/build_glm5next.cpp
             graphs/build_raon1.cpp
             graphs/build_xing4.cpp
@@ -153,6 +154,10 @@ add_library(llama
             graphs/build_smollm3.cpp
             graphs/build_spark2_5.cpp
             )
+
+if (GGML_NUMA_SHARD)
+    target_sources(llama PRIVATE llama-numa.h llama-numa.cpp)
+endif()
 
 target_include_directories(llama PUBLIC . ../include)
 target_include_directories(llama PRIVATE ../ggml/src)

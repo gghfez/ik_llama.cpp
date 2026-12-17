@@ -578,6 +578,10 @@ bool common_chat_templates_was_explicit(const struct common_chat_templates * tmp
     return tmpls->has_explicit_template;
 }
 
+const common_chat_template & common_chat_templates_select(const struct common_chat_templates * tmpls, bool has_tools) {
+    return has_tools && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+}
+
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant) {
     if (!variant.empty()) {
         if (variant == "tool_use") {
@@ -775,6 +779,12 @@ static bool is_inkling2_template(const std::string & src) {
     return src.find("<|content_invoke_tool_json|>") != std::string::npos && src.find("<|content_model_end_sampling|>") != std::string::npos;
 }
 
+static bool is_kimi_k3_template(const std::string & src) {
+    return src.find("<|open|>") != std::string::npos &&
+           src.find("<|close|>") != std::string::npos &&
+           src.find("<|end_of_msg|>") != std::string::npos;
+}
+
 static std::string common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
@@ -793,7 +803,8 @@ static std::string common_chat_template_direct_apply_impl(
     // ecosystem-standard `enable_thinking`, so the normal toggle never reaches it. Bridge the
     // standard control to it here so reasoning works on and off through `enable_thinking`. An
     // explicit `thinking` chat_template_kwarg still wins (merged via extra_context below).
-    if (tmpl.source().find("<|pangu_text_start|>") != std::string::npos) {
+    if (tmpl.source().find("<|pangu_text_start|>") != std::string::npos ||
+        is_kimi_k3_template(tmpl.source())) {
         inp["thinking"] = inputs.enable_thinking;
     }
     // Inkling sets its thinking level from `reasoning_effort` and ignores `enable_thinking`.
@@ -924,7 +935,7 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
                 const auto & schema   = function.at("parameters");
 
                 tool_choice |=
-                    p.rule("tool-" + name, p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
+                    p.rule("tool-fn-" + name, p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
                                                p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)));
             });
 
@@ -946,15 +957,6 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
         data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
 
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
-            if (has_response_format) {
-                auto schema = inputs.json_schema;
-                builder.resolve_refs(schema);
-            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -1065,7 +1067,7 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
                 //   <|channel|>(commentary|analysis) to=functions.NAME[constraint]<|message|>ARGS
                 auto tool_in_channel = p.tool(p.tool_open(channel + func_name + constraint + p.literal("<|message|>")) + args);
 
-                tool_choice |= p.rule("tool-" + name, tool_in_role | tool_in_channel);
+                tool_choice |= p.rule("tool-fn-" + name, tool_in_role | tool_in_channel);
             });
 
             auto tool_call  = p.trigger_rule("tool-call", tool_choice);
@@ -1085,15 +1087,6 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
-            if (has_response_format) {
-                auto schema = inputs.json_schema;
-                builder.resolve_refs(schema);
-            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -1201,7 +1194,7 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
                 // TODO @aldehir : need to extend json-schema-to-grammar to produce more than JSON rules
                 // const auto & params   = function.at("parameters");
 
-                tool_choice |= p.rule("tool-" + name, p.tool(p.sequence({
+                tool_choice |= p.rule("tool-fn-" + name, p.tool(p.sequence({
                     p.tool_open(p.tool_name(p.literal(name)) + p.peek(p.literal("{"))),
                     p.tool_args(p.ref("gemma4-dict")),
                 })));
@@ -1232,15 +1225,6 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
-            if (has_response_format) {
-                auto schema = inputs.json_schema;
-                builder.resolve_refs(schema);
-            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -1298,7 +1282,7 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
                 p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema))
             );
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
         });
 
         auto content_only = content_until_end;
@@ -1327,11 +1311,6 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
 
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -1425,7 +1404,7 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
                 p.tool_close(p.optional((p.literal(CALL_END))))
             );
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
         });
 
         // Tool calls section: <|tool_calls_section_begin|> tool_calls <|tool_calls_section_end|>
@@ -1448,11 +1427,6 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -1461,6 +1435,124 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
         };
     }
 
+    return data;
+}
+
+// Kimi K3 - XTML tagged format: <|open|>/<|close|>/<|sep|>/<|end_of_msg|>
+static common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &    tmpl,
+                                                          const autoparser::generation_params & inputs) {
+    common_chat_params data;
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+    data.supports_thinking = true;
+
+    const std::string SEP         = "<|sep|>";
+    const std::string MSG_START   = "<|open|>message role=\"assistant\"<|sep|>";
+    const std::string THINK_START = "<|open|>think<|sep|>";
+    const std::string THINK_END   = "<|close|>think<|sep|>";
+    const std::string RESP_START  = "<|open|>response<|sep|>";
+    const std::string RESP_END    = "<|close|>response<|sep|>";
+    const std::string TOOLS_START = "<|open|>tools<|sep|>";
+    const std::string TOOLS_END   = "<|close|>tools<|sep|>";
+    const std::string CALL_START  = "<|open|>call tool=\"";
+    const std::string CALL_END    = "<|close|>call<|sep|>";
+    const std::string JSON_START  = "<|open|>json type=\"object\"<|sep|>";
+    const std::string JSON_END    = "<|close|>json<|sep|>";
+    const std::string ARG_START   = "<|open|>argument key=\"";
+    const std::string ARG_END     = "<|close|>argument<|sep|>";
+    const std::string MSG_END     = "<|close|>message<|sep|>";
+    const std::string EOM_TOKEN   = "<|end_of_msg|>";
+
+    data.thinking_start_tag = THINK_START;
+    data.thinking_end_tag   = THINK_END;
+    data.preserved_tokens   = { "<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>" };
+
+    const bool has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    const bool include_grammar = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto end = p.end();
+        auto generation_prompt = p.prefix(inputs.generation_prompt, THINK_START);
+        auto start = p.optional(p.literal(MSG_START));
+        auto reasoning = p.eps();
+        if (inputs.enable_thinking) {
+            auto think_end = p.until_one_of({ THINK_END, RESP_START, RESP_END, TOOLS_START, MSG_END });
+            auto think_body = extract_reasoning ? p.reasoning(think_end) : p.content(think_end);
+            reasoning = p.optional(p.optional(p.literal(THINK_START)) + think_body +
+                                   p.optional(p.literal(THINK_END)));
+        }
+        auto response = p.optional(p.literal(RESP_START)) +
+                        p.content(p.until_one_of({ RESP_END, TOOLS_START, MSG_END })) +
+                        p.optional(p.literal(RESP_END));
+        auto trailer = p.optional(p.literal(MSG_END)) + p.optional(p.literal(EOM_TOKEN));
+
+        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+            return generation_prompt + start + reasoning + response + trailer + end;
+        }
+
+        auto tool_choices = p.choice();
+        size_t tool_index = 0;
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & function = tool.at("function");
+            const std::string name = function.at("name");
+            const json schema = (function.contains("parameters") && function.at("parameters").is_object())
+                      ? function.at("parameters")
+                      : json::object();
+            auto args = p.eps();
+            if (schema.contains("properties") && !schema.at("properties").empty()) {
+                auto arg_choices = p.choice();
+                size_t param_index = 0;
+                for (const auto & prop : schema.at("properties").items()) {
+                    const std::string & key = prop.key();
+                    std::string type = "string";
+                    if (prop.value().is_object() && prop.value().contains("type")) {
+                        const auto & t = prop.value().at("type");
+                        if (t.is_string()) {
+                            type = t.get<std::string>();
+                        } else if (t.is_array()) {
+                            bool has_string = false;
+                            for (const auto & e : t) {
+                                has_string = has_string || (e.is_string() && e == "string");
+                            }
+                            type = has_string ? "string" : "json";
+                        } else {
+                            type = "json";
+                        }
+                    }
+                    auto value = type == "string" ? p.tool_arg_string_value(p.until(ARG_END))
+                                                  : p.tool_arg_value(p.until(ARG_END));
+                    arg_choices |= p.rule("kimi-k3-arg-" + std::to_string(tool_index) + "-" + std::to_string(param_index++),
+                                          p.tool_arg(p.tool_arg_open(p.literal(ARG_START)) +
+                                                     p.tool_arg_name(p.literal(key)) + p.literal("\"") +
+                                                     p.until(SEP) + p.literal(SEP) + value +
+                                                     p.tool_arg_close(p.literal(ARG_END))));
+                }
+                args = p.zero_or_more(arg_choices);
+            }
+            auto json_args = p.literal(JSON_START) +
+                             p.tool_args(p.schema(p.json(), "tool-" + name + "-json-schema", schema, false)) +
+                             p.literal(JSON_END);
+            auto call = p.tool(p.tool_open(p.literal(CALL_START) + p.tool_name(p.literal(name)) + p.literal("\"") +
+                                           p.until(SEP) + p.literal(SEP)) +
+                               (json_args | p.tool_args(args)) + p.tool_close(p.literal(CALL_END)));
+            tool_choices |= p.rule("kimi-k3-tool-" + std::to_string(tool_index++), call);
+        });
+
+        auto tools_section = p.trigger_rule("kimi-k3-tool-call",
+                p.literal(TOOLS_START) + p.one_or_more(tool_choices) + p.literal(TOOLS_END));
+        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tools_section : p.optional(tools_section);
+        return generation_prompt + start + reasoning + response + tools + trailer + end;
+    });
+    data.parser = parser.save();
+
+    if (include_grammar) {
+        data.grammar_lazy = inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder, data.grammar_lazy);
+        });
+        data.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOLS_START } };
+    }
     return data;
 }
 
@@ -1536,7 +1628,7 @@ static common_chat_params common_chat_params_init_mirothinker(const common_chat_
                 p.space() + p.tool_close(p.literal(CALL_END))
             );
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
             });
 
         // Tool calls section: <use_mcp_tool> tool_calls </use_mcp_tool>
@@ -1558,11 +1650,6 @@ static common_chat_params common_chat_params_init_mirothinker(const common_chat_
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema = function.at("parameters");
-                builder.resolve_refs(schema);
-                });
             parser.build_grammar(builder, data.grammar_lazy);
             });
 
@@ -1643,11 +1730,6 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -1727,11 +1809,6 @@ static common_chat_params common_chat_params_init_lfm2_5(const common_chat_templ
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
             parser.build_grammar(builder, data.grammar_lazy);
         });
         foreach_function(inputs.tools, [&](const json & tool) {
@@ -1776,7 +1853,7 @@ static common_chat_params common_chat_params_init_gigachat_v3(
 
                 auto tool_open = p.tool_open(p.literal("{") << tool_name);
 
-                tool_choice |= p.rule("tool-" + name, tool_open << "," << tool_args << "}");
+                tool_choice |= p.rule("tool-fn-" + name, tool_open << "," << tool_args << "}");
             }
 
             // Define the tool call structure
@@ -1801,11 +1878,6 @@ static common_chat_params common_chat_params_init_gigachat_v3(
         data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
 
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto schema = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -1979,7 +2051,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                          ? p.tool_arg_string_value(p.until(PARAM_END))
                          : p.tool_arg_json_value(p.schema(p.json(),
                                                           "tool-" + name + "-arg-" + param_name + "-schema",
-                                                          param_schema, false))) +
+                                                          common_schema_with_root(param_schema, params), false))) +
                     p.tool_arg_close(p.literal(PARAM_END)));
 
                 auto named_arg = p.rule("tool-" + name + "-arg-" + param_name, arg);
@@ -2013,7 +2085,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                 invoke_body + p.space() +
                 p.tool_close(p.literal(INVOKE_END)));
 
-            tool_choice |= p.rule("tool-" + name, func_parser);
+            tool_choice |= p.rule("tool-fn-" + name, func_parser);
         });
 
         auto require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
@@ -2041,15 +2113,6 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
-                builder.resolve_refs(schema);
-            });
-            if (has_response_format) {
-                auto schema = inputs.json_schema;
-                builder.resolve_refs(schema);
-            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -2170,7 +2233,7 @@ static common_chat_params common_chat_params_init_minimax_m3(const common_chat_t
                          ? p.tool_arg_string_value(p.until(p_close))
                          : p.tool_arg_json_value(p.schema(p.json(),
                                                           "tool-" + name + "-arg-" + param_name + "-schema",
-                                                          param_schema, false))) +
+                                                          common_schema_with_root(param_schema, params), false))) +
                     p.tool_arg_close(p.literal(p_close)));
 
                 auto named_arg = p.rule("tool-" + name + "-arg-" + param_name, arg);
@@ -2203,7 +2266,7 @@ static common_chat_params common_chat_params_init_minimax_m3(const common_chat_t
                 p.space() + args_seq + p.space() +
                 p.tool_close(p.literal(INVOKE_END)));
 
-            tool_choice |= p.rule("tool-" + name, func_parser);
+            tool_choice |= p.rule("tool-fn-" + name, func_parser);
         });
 
         auto require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
@@ -2232,15 +2295,6 @@ static common_chat_params common_chat_params_init_minimax_m3(const common_chat_t
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
-                builder.resolve_refs(schema);
-            });
-            if (has_response_format) {
-                auto schema = inputs.json_schema;
-                builder.resolve_refs(schema);
-            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -2362,11 +2416,6 @@ static common_chat_params common_chat_params_init_cohere2moe(const common_chat_t
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -2454,7 +2503,7 @@ static common_chat_params common_chat_params_init_k2_horizon(const common_chat_t
                 auto value_parser = is_string
                     ? p.tool_arg_string_value(p.until("</ifm|arg_value>"))
                     : p.tool_arg_json_value(
-                        p.schema(p.json(), "tool-" + name + "-arg-" + param_name + "-schema", param_schema, false));
+                        p.schema(p.json(), "tool-" + name + "-arg-" + param_name + "-schema", common_schema_with_root(param_schema, params), false));
 
                 auto arg = p.tool_arg(
                     p.tool_arg_open(p.literal("<ifm|arg_key>") + p.tool_arg_name(p.literal(param_name)) + p.literal("</ifm|arg_key>\n")) +
@@ -2476,7 +2525,7 @@ static common_chat_params common_chat_params_init_k2_horizon(const common_chat_t
                 p.tool_args(args) +
                 p.tool_close(p.literal(TOOL_CALL_END)));
 
-            tool_choice |= p.rule("tool-" + name, func_parser);
+            tool_choice |= p.rule("tool-fn-" + name, func_parser);
         });
 
         auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
@@ -2497,11 +2546,6 @@ static common_chat_params common_chat_params_init_k2_horizon(const common_chat_t
     if (include_grammar) {
         data.grammar_lazy = !(has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED);
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.at("parameters");
-                builder.resolve_refs(schema);
-            });
             parser.build_grammar(builder, data.grammar_lazy);
         });
         data.grammar_triggers = {
@@ -2796,7 +2840,7 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
                         p.negate(p.literal("<![CDATA[")) + p.tool_arg_string_value(p.until("</param>")) + p.tool_arg_close(p.literal("</param>")),
                     })
                     : p.tool_arg_json_value(
-                            p.schema(p.json(), "tool-" + name + "-arg-" + param_name + "-schema", param_schema, false)) +
+                            p.schema(p.json(), "tool-" + name + "-arg-" + param_name + "-schema", common_schema_with_root(param_schema, params), false)) +
                         p.tool_arg_close(p.literal("</param>"));
 
                 auto arg = p.tool_arg(
@@ -2816,7 +2860,7 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
                 p.tool_args(args) +
                 p.tool_close(p.literal("</function>")));
 
-            tool_choice |= p.rule("tool-" + name, tool_parser);
+            tool_choice |= p.rule("tool-fn-" + name, tool_parser);
         });
 
         auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
@@ -2837,15 +2881,6 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
-                builder.resolve_refs(schema);
-            });
-            if (has_response_format) {
-                auto schema = inputs.json_schema;
-                builder.resolve_refs(schema);
-            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
 
@@ -2917,7 +2952,7 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
                 params["properties"] = props;
             }
             auto args = p.tool_args(p.schema(p.json_object(), "tool-" + name + "-schema", params));
-            tool_choice |= p.rule("tool-" + name, p.tool(
+            tool_choice |= p.rule("tool-fn-" + name, p.tool(
                 p.tool_open(header + p.tool_name(p.literal(name)) + p.literal("<|content_invoke_tool_json|>")) +
                 p.literal("{") + p.space() + p.json_member("name", p.literal(json(name).dump())) + p.space() + p.literal(",") +
                 p.space() + p.json_member("args", args) + p.space() + p.literal("}") + end));
@@ -2933,14 +2968,6 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
     if (has_tools || has_response_format) {
         data.grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
-                auto schema = tool.at("function").at("parameters");
-                builder.resolve_refs(schema);
-            });
-            if (has_response_format) {
-                auto schema = inputs.json_schema;
-                builder.resolve_refs(schema);
-            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
     }
@@ -2986,6 +3013,12 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     if (src.find(">>>all") != std::string::npos && src.find(">>>${recipient}") != std::string::npos) {
         LOG_DBG("Using specialized template: Functionary v3.2\n");
         return common_chat_params_init_functionary_v3_2(tmpl, params);
+    }
+
+    // Kimi K3 - XTML markers are unique to this template.
+    if (is_kimi_k3_template(src)) {
+        LOG_DBG("Using specialized template: Kimi K3\n");
+        return common_chat_params_init_kimi_k3(tmpl, params);
     }
 
     // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
@@ -3107,8 +3140,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
-    const auto & tmpl =
-        params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+    const auto & tmpl = common_chat_templates_select(tmpls, !inputs.tools.empty());
     const auto & src             = tmpl.source();
     const auto & caps            = tmpl.original_caps();
     params.messages              = render_message_to_json(inputs.messages, tmpl.original_caps());

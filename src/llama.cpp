@@ -20,6 +20,9 @@
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
+#ifdef GGML_NUMA_SHARD
+#include "llama-numa.h"
+#endif
 #include "llama-build-context.h"
 #include "llama-cparams.h"
 #include "llama-hparams.h"
@@ -34,6 +37,9 @@
 #include "unicode.h"
 
 #include "ggml.h"
+#ifdef GGML_NUMA_SHARD
+#include "ggml-numa.h"
+#endif
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
@@ -102,6 +108,9 @@ void llama_set_mtp_n_heads(struct llama_context * ctx, int32_t mtp_n_heads);
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#ifdef GGML_NUMA_SHARD
+#include <cerrno>
+#endif
 #include <cfloat>
 #include <cinttypes>
 #include <climits>
@@ -429,6 +438,9 @@ static const char * llama_expert_gating_func_name(llm_expert_gating_func_type ty
 }
 
 llama_model::~llama_model() {
+#ifdef GGML_NUMA_SHARD
+    llama_numa_free_model_copies(*this);
+#endif
     for (struct ggml_context * ctx : ctxs) {
         ggml_free(ctx);
     }
@@ -601,6 +613,7 @@ struct llama_context::Prev {
     int n_outputs;
     int n_kv;
     int n_tokens;
+    int n_unique_pos;
     int save_per_step_ssm;
     int per_step_max_allocated;
     llama_mtp_op_type mtp_op_type;
@@ -723,7 +736,7 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
     printf("    update_cache_copies() must have failed\n");
 }
 
-bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
+bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash, int n_uniq_pos) {
     if (!cparams.graph_reuse) return false;
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
@@ -752,6 +765,7 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            kv_self_used.n == the_prev->n_kv &&
            n_outputs == the_prev->n_outputs &&
            u_batch.n_tokens == the_prev->n_tokens &&
+           n_uniq_pos == the_prev->n_unique_pos &&
            cparams.mtp_op_type == the_prev->mtp_op_type &&
            mtp_step_idx == the_prev->mtp_step_idx &&
            mtp_n_heads == the_prev->mtp_n_heads &&
@@ -1043,6 +1057,9 @@ static inline uint32_t llama_kv_v_row_embd(
         uint32_t              il) {
     // openPangu caches the 512-d compressed latent as its (transposed) V, not per-head values
     if (model.arch == LLM_ARCH_OPENPANGU) {
+        return hparams.n_lora_kv;
+    }
+    if (model.arch == LLM_ARCH_KIMI_K3) {
         return hparams.n_lora_kv;
     }
 
@@ -1750,11 +1767,13 @@ static bool llama_kv_cache_init(
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
             } else {
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
-                if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
-                    LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
-                    return false;
+                if (model.arch != LLM_ARCH_KIMI_K3) {
+                    if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
+                        LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
+                        return false;
+                    }
+                    v = ggml_new_tensor_1d(ctx, this_type_v, v_ne);
                 }
-                v = ggml_new_tensor_1d(ctx, this_type_v, v_ne);
             }
 
             if (model.arch == LLM_ARCH_INKLING2_LOOP) {
@@ -1859,10 +1878,12 @@ static bool llama_kv_cache_init(
                 split_v_l.ggml.split_dim = 0;
                 split_v_l.ggml.splits    = split_v_l.tensor_splits.data();
                 k->extra = (void *)&split_k_l.ggml;
-                v->extra = (void *)&split_v_l.ggml;
+                if (v) {
+                    v->extra = (void *)&split_v_l.ggml;
+                }
             }
             cache.k_l.push_back(k);
-            if (!is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
+            if (v && !is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
                 cache.v_l.push_back(v);
             }
         }
@@ -1900,6 +1921,15 @@ static bool llama_kv_cache_init(
                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
                 return false;
             }
+#ifdef GGML_NUMA_SHARD
+            // --numa shard: node policy of the buffer and of the recurrent state's head ranges, before the clear
+            try {
+                llama_numa_preplace_kv(cache, hparams, buf);
+            } catch (...) {
+                ggml_backend_buffer_free(buf);   // not owned by cache.bufs yet
+                throw;
+            }
+#endif
             ggml_backend_buffer_clear(buf, 0);
             LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
             cache.bufs.push_back(buf);
@@ -1929,6 +1959,13 @@ static bool llama_kv_cache_init(
             }
             printf("\n");
         }
+    }
+#endif
+#ifdef GGML_NUMA_SHARD
+
+    // --numa shard: a copy of the KV cache per node (writes are replicated in the graph, reads are node-local)
+    if (!llama_numa_copy_kv_cache(cache, hparams)) {
+        return false;
     }
 #endif
 
@@ -1986,6 +2023,9 @@ static bool llama_kv_cache_find_slot(
         // allow getting the range of used cells, from head to head + n
         cache.head = min;
         cache.n    = max - min + 1;
+        if (max >= min) {
+            cache.used_max = std::max(cache.used_max, (uint32_t) (max + 1));
+        }
 
         // sanity check
         return max >= min;
@@ -2033,6 +2073,11 @@ static bool llama_kv_cache_find_slot(
         }
     }
 
+    if (cache.used > 0 && cache.head + n_tokens < cache.used_max) {
+        // the batch fills a hole below cells that are still in use: cell order no longer matches position order
+        cache.cells_disordered = true;
+    }
+
     for (uint32_t i = 0; i < n_tokens; i++) {
         cache.cells[cache.head + i].pos = batch.pos[i];
         cache.cells[cache.head + i].tok = batch.token ? batch.token[i] : -1;
@@ -2078,7 +2123,7 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
     const uint32_t src_row = cache.sink_rows + live - W;
     const uint32_t dst_row = cache.sink_rows;
 
-    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+    auto move_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
         // The nbytes % sizeof(float) condition is just laziness. It should be true for any cache type.
         if (!tensor->view_src && dst_offset < src_offset && nbytes % sizeof(float) == 0) {
             auto max_bytes = sizeof(float)*((src_offset - dst_offset)/sizeof(float));
@@ -2108,6 +2153,13 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
         }
         ggml_backend_tensor_get(tensor, scratch.data(), src_offset, nbytes);
         ggml_backend_tensor_set(tensor, scratch.data(), dst_offset, nbytes);
+    };
+    auto copy_bytes = [&](ggml_tensor * tensor, size_t src_offset, size_t dst_offset, size_t nbytes) {
+        move_bytes(tensor, src_offset, dst_offset, nbytes);
+#ifdef GGML_NUMA_SHARD
+        // the move writes node 0's copy only
+        ggml_numa_tensor_resync_range(tensor, dst_offset, nbytes);
+#endif
     };
 
     for (size_t il = 0; il < cache.k_l.size(); ++il) {
@@ -2186,6 +2238,9 @@ static void llama_kv_cache_compact_swa(struct llama_context & lctx, uint32_t n_t
                 memmove(row + (size_t) dst_row*v_size_el, row + (size_t) src_row*v_size_el, (size_t) W*v_size_el);
             }
             ggml_backend_tensor_set(vl, scratch.data(), 0, nbytes);
+#ifdef GGML_NUMA_SHARD
+            ggml_numa_tensor_resync(vl);
+#endif
         }
     }
 
@@ -2572,8 +2627,15 @@ bool  llama_kv_cache::llama_ckpt_mode_equal(llama_ckpt_data ckpt_type, int mode)
     return ckpt.selected_spec_mode == mode;
 }
 
-bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
+bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, int n_threads) {
+    GGML_UNUSED(n_threads); // used only by --numa shard placement
     if (ckpt.per_step_max_allocated >= max_tokens) {
+#ifdef GGML_NUMA_SHARD
+        // reused: place again if the batch thread count changed (the writer partition depends on it)
+        if (n_threads > 0 && n_threads != ckpt.per_step_numa_threads) {
+            llama_per_step_numa_report(llama_per_step_numa_bind(ckpt, model, ckpt.per_step_max_allocated, n_threads, "reuse"));
+        }
+#endif
         return true;
     }
 
@@ -2733,7 +2795,9 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
             ckpt.release_per_step();
             return false;
         }
+#ifndef GGML_NUMA_SHARD
         ggml_backend_buffer_clear(buf, 0);
+#endif
         LLAMA_LOG_INFO("%s: %10s per-step buffer = %8.2f MiB (max_tokens=%d)\n", __func__,
                        ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, max_tokens);
         ckpt.per_step_ctxs.push_back(ctx);
@@ -2741,6 +2805,14 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
     }
 
     ckpt.per_step_max_allocated = max_tokens;
+#ifdef GGML_NUMA_SHARD
+    // bind before the first touch, then clear (the clear populates the pages on their node)
+    const llama_ckpt_numa_plan numa_plan = llama_per_step_numa_bind(ckpt, model, max_tokens, n_threads, "alloc");
+    for (ggml_backend_buffer_t b : ckpt.per_step_bufs) {
+        ggml_backend_buffer_clear(b, 0);
+    }
+    llama_per_step_numa_report(numa_plan);
+#endif
     return true;
 }
 
@@ -2891,6 +2963,10 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
         ggml_backend_buffer_clear(buf, 0);
     }
     llama_glm5next_kpool_forget_all(cache);
+#ifdef GGML_NUMA_SHARD
+    // the clear zeroes node 0's copy only
+    llama_numa_resync_kv(cache, true);
+#endif
 }
 
 static bool llama_kv_cache_seq_rm(
@@ -3086,7 +3162,7 @@ static void llama_kv_cache_seq_add(
     // a recurrent layer keeps an absolute-position history (conv window + SSM state) that a
     // cell shift cannot move; the common/server layers already refuse this, so only the raw C
     // API can get here
-    GGML_ASSERT(!cache.conv_state_position_strict &&
+    GGML_ASSERT((!cache.conv_state_position_strict || cache.recurrent) &&
             "K-shift/context shift is not supported for the Mamba-2 recurrent state");
     // a compacted layer holds window rows rather than one row per context cell, so the cells this
     // would re-position do not describe it
@@ -3483,6 +3559,11 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     new_output->nb[3] = new_output->nb[2] * new_output->ne[2];
     GGML_ASSERT(ggml_nbytes(new_output.get()) == nbytes_new);
     new_output->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(model.output->buffer), nbytes_new);
+    if (new_output->buffer == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to allocate %zu bytes for the extra output tensor => not requantizing\n", __func__, nbytes_new);
+        return;
+    }
+    model.bufs.push_back(new_output->buffer);
     new_output->data   = ggml_backend_buffer_get_base(new_output->buffer);
     new_output->op     = GGML_OP_NONE;
     for (int j = 0; j < GGML_MAX_SRC; ++j) new_output->src[j] = nullptr;
@@ -4838,8 +4919,8 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             ow_size += size;
             continue;
         }
-        if (model.arch == LLM_ARCH_DEEPSEEK41 && name == "per_layer_token_embd.weight") {
-            // ple.* layout: the shared Engram table, host-resident and read by get_rows like engram_embd
+        if ((model.arch == LLM_ARCH_DEEPSEEK41 || model.arch == LLM_ARCH_QWEN4EXP) && name == "per_layer_token_embd.weight") {
+            // ple.* layout: the shared Engram table (qwen4exp: the PLE table), host-resident and read by get_rows like engram_embd
             continue;
         }
         if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_RAON1_NANO) {
@@ -4919,12 +5000,14 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             continue;
         }
         result[il] += size;
-        if (auto pos = name.rfind(".bias"); pos < name.size() && name.size() - pos == 5) {
-            // bias, we don't need to account for those
-            continue;
+        static const std::vector<std::string> ignored_tensors{".bias", ".scale", ".nt_cols", ".nt_vals"};
+        bool ignore = false;
+        for (auto & ignored : ignored_tensors) {
+            if (auto pos = name.rfind(ignored); pos < name.size() && name.size() - pos == ignored.size()) {
+                ignore = true; break;
+            }
         }
-        if (auto pos = name.rfind(".scale"); pos < name.size() && name.size() - pos == 6) {
-            // bias, we don't need to account for those
+        if (ignore) {
             continue;
         }
         bool is_mla = false;
@@ -4953,16 +5036,14 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             if (ttype == LLM_TENSOR_FFN_GATE_UP_EXPS || ttype == LLM_TENSOR_FFN_GATE_EXPS || ttype == LLM_TENSOR_FFN_UP_EXPS || ttype == LLM_TENSOR_FFN_DOWN_EXPS) {
                 auto size = t->ne[1] * n_ubatch * model.hparams.n_expert_used * sizeof(float);
                 ffn_exps[il] += size;
-                if (name.find(".bias") == std::string::npos) {
-                    if (ttype == LLM_TENSOR_FFN_GATE_UP_EXPS || ttype == LLM_TENSOR_FFN_UP_EXPS) {
-                        experts[il].up = t;
-                    }
-                    else if (ttype == LLM_TENSOR_FFN_GATE_EXPS) {
-                        experts[il].gate = t;
-                    }
-                    else if (ttype == LLM_TENSOR_FFN_DOWN_EXPS) {
-                        experts[il].down = t;
-                    }
+                if (ttype == LLM_TENSOR_FFN_GATE_UP_EXPS || ttype == LLM_TENSOR_FFN_UP_EXPS) {
+                    experts[il].up = t;
+                }
+                else if (ttype == LLM_TENSOR_FFN_GATE_EXPS) {
+                    experts[il].gate = t;
+                }
+                else if (ttype == LLM_TENSOR_FFN_DOWN_EXPS) {
+                    experts[il].down = t;
                 }
             }
             else if (ttype == LLM_TENSOR_FFN_UP_SHEXP || ttype == LLM_TENSOR_FFN_GATE_SHEXP || ttype == LLM_TENSOR_FFN_DOWN_SHEXP) {
@@ -5064,6 +5145,98 @@ static const llama_mmap * llama_mapping_for_data(const llama_mmaps & mappings, c
     return nullptr;
 }
 
+// Kimi-K3 reads V from the latent MLA cache; MLA=0 and MLA=1 without flash
+// attention would read a V cache that K3 never allocates.
+static int llama_fix_mla_attn(const llama_model & model, int mla_attn, bool flash_attn) {
+    if (model.arch == LLM_ARCH_KIMI_K3 && (mla_attn == 0 || (mla_attn == 1 && !flash_attn))) {
+        LLAMA_LOG_WARN("Kimi-K3: mla_attn=%d without the latent V path is not supported, using 3\n", mla_attn);
+        return 3;
+    }
+    return mla_attn;
+}
+
+static void llm_process_nt_dim0_tensors(const llama_model & model, const std::vector<ggml_tensor *> & nt_dim0_tensors) {
+    if (nt_dim0_tensors.empty()) return;
+
+    std::vector<int32_t> columns_all, columns;
+    std::vector<char> values_all, values;
+    for (auto t : nt_dim0_tensors) {
+        if (!t->extra) {
+            throw std::runtime_error("Found tensor in the list of exact column tensors that is not split between GPUs");
+        }
+        auto it = model.nt_exact_map.find(t);
+        if (it == model.nt_exact_map.end()) {
+            throw std::runtime_error("Found tensor in the list of exact column tensors that does not have an entry in the nt_tensors map");
+        }
+        auto extra = (ggml_split_tensor_t *)t->extra;
+        auto cols  = it->second.cols;
+        auto vals  = it->second.vals;
+        if (!cols || !vals) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
+        auto cols_extra = (ggml_split_tensor_t *)cols->extra;
+        auto vals_extra = (ggml_split_tensor_t *)vals->extra;
+        if (!cols_extra || !vals_extra) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
+        if (extra->n_device != cols_extra->n_device || extra->n_device != vals_extra->n_device) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
+        const int64_t n_cols    = cols->ne[0];
+        const int64_t n_expert  = cols->ne[1];
+        const size_t  vals_row  = ggml_row_size(vals->type, vals->ne[0]);
+        if (cols->type != GGML_TYPE_I32 || vals->ne[1] != n_cols || vals->ne[2] != n_expert) {
+            throw std::runtime_error("Found bad exact columns entry");
+        }
+        LLAMA_LOG_DEBUG("%s: processing exact columns for tensor %s with dim0 split\n", __func__, t->name);
+        LLAMA_LOG_DEBUG("    cols: %s, %ld x %ld x %ld\n", cols->name, cols->ne[0], cols->ne[1], cols->ne[2]);
+        LLAMA_LOG_DEBUG("    vals: %s, %ld x %ld x %ld\n", vals->name, vals->ne[0], vals->ne[1], vals->ne[2]);
+        const size_t nbytes_cols = ggml_nbytes(cols);
+        const size_t nbytes_vals = ggml_nbytes(vals);
+        columns_all.resize(ggml_nelements(cols));
+        values_all.resize(nbytes_vals);
+        bool fetched = false;
+        int64_t first_col = 0;
+        for (int id = 0; id < extra->n_device; ++id) {
+            if (!extra->splits[id]) {
+                if (cols_extra->splits[id] || vals_extra->splits[id]) {
+                    throw std::runtime_error("Found bad exact columns entry");
+                }
+                continue;
+            }
+            if (!cols_extra->splits[id] || !vals_extra->splits[id]) {
+                throw std::runtime_error("Found bad exact columns entry");
+            }
+            if (ggml_backend_buffer_is_host(cols_extra->splits[id]->buffer) || ggml_backend_buffer_is_host(vals_extra->splits[id]->buffer)) {
+                throw std::runtime_error("Found exact column data on the host in split mode graph");
+            }
+            if (!fetched) {
+                ggml_backend_tensor_get(cols_extra->splits[id], columns_all.data(), 0, nbytes_cols);
+                ggml_backend_tensor_get(vals_extra->splits[id], values_all.data(),  0, nbytes_vals);
+                fetched = true;
+            }
+            columns = columns_all;
+            values  = values_all;
+            const int64_t last_col = first_col + extra->splits[id]->ne[0];
+            LLAMA_LOG_DEBUG("id = %d, first_col = %ld, last_col = %ld\n", id, first_col, last_col);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                for (int64_t i = 0; i < n_cols; ++i) {
+                    auto & col = columns[e*n_cols + i];
+                    if (col >= first_col && col < last_col) {
+                        col -= first_col;
+                    } else {
+                        col = 0;
+                        std::memset(values.data() + (e*n_cols + i)*vals_row, 0, vals_row);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(cols_extra->splits[id], columns.data(), 0, nbytes_cols);
+            ggml_backend_tensor_set(vals_extra->splits[id], values.data(),  0, nbytes_vals);
+            first_col = last_col;
+        }
+    }
+}
+
 // Returns false if canceled by progress_callback
 static bool llm_load_tensors(
         llama_model_loader & ml,
@@ -5099,6 +5272,8 @@ static bool llm_load_tensors(
     constexpr size_t k_default_mem_margin = 1024 * 1024 * 1024;
 
     auto & hparams = model.hparams;
+
+    mla_attn = llama_fix_mla_attn(model, mla_attn, flash_attn);
 
     if (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         auto & all_models = llama_all_loaded_models();
@@ -5587,65 +5762,17 @@ static bool llm_load_tensors(
 
     use_mmap_buffer = cth->create_tensors();
 
-    {
-        std::vector<std::pair<ggml_context *, ggml_tensor *>> nt_weights, nt_views;
-        for (auto & it : ctx_map) {
-            for (ggml_tensor * t = ggml_get_first_tensor(it.second); t; t = ggml_get_next_tensor(it.second, t)) {
-                if (t->type == GGML_TYPE_IQ4_NT || t->type == GGML_TYPE_IQ3_NT) (t->view_src ? nt_views : nt_weights).push_back({it.second, t});
-            }
-        }
-        auto nt_companions = [&ml](const ggml_tensor * t, std::string & cname, std::string & vname) {
-            std::string base = ggml_get_name(t);
-            if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.resize(base.size() - 7);
-            cname = base + ".nt_cols";
-            vname = base + ".nt_vals";
-            return std::make_pair(ml.get_tensor_meta(cname.c_str()), ml.get_tensor_meta(vname.c_str()));
-        };
-        for (auto & [ctx, t] : nt_views) {
-            std::string cname, vname;
-            if (nt_companions(t, cname, vname).first) {
-                throw std::runtime_error(format("%s has NT exact columns but is loaded as a view of a merged tensor", ggml_get_name(t)));
-            }
-        }
-        for (auto & [ctx, t] : nt_weights) {
-            std::string cname, vname;
-            const auto [cm, vm] = nt_companions(t, cname, vname);
-            if (!cm || !vm) continue;
-            if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && t->extra) {
-                throw std::runtime_error(format("%s has NT exact columns, which split mode graph does not support", ggml_get_name(t)));
-            }
-            if (cm->type != GGML_TYPE_I32 || (vm->type != GGML_TYPE_BF16 && vm->type != GGML_TYPE_F32) || vm->ne[0] != t->ne[1] ||
-                vm->ne[1] != cm->ne[0] || vm->ne[2] != cm->ne[1] || cm->ne[1] != t->ne[2]) {
-                throw std::runtime_error(format("NT companion tensors of %s have unexpected shapes", ggml_get_name(t)));
-            }
-            auto & ex = model.nt_exact_map[t];
-            ex.cols = ml.create_tensor(ctx, cname, {cm->ne[0], cm->ne[1]});
-            ex.vals = ml.create_tensor(ctx, vname, {vm->ne[0], vm->ne[1], vm->ne[2]});
-        }
-        std::unordered_set<std::string> attached;
-        for (auto & it : model.nt_exact_map) { attached.insert(ggml_get_name(it.second.cols)); attached.insert(ggml_get_name(it.second.vals)); }
-        std::vector<std::pair<std::string, std::vector<int64_t>>> orphans;
-        for (const auto & w : ml.weights) {
-            const std::string n = ggml_get_name(w.tensor);
-            const bool companion = (n.size() > 8 && (n.compare(n.size() - 8, 8, ".nt_cols") == 0 || n.compare(n.size() - 8, 8, ".nt_vals") == 0));
-            if (companion && !attached.count(n)) orphans.push_back({n, std::vector<int64_t>(w.tensor->ne, w.tensor->ne + ggml_n_dims(w.tensor))});
-        }
-        for (auto & [n, ne] : orphans) ml.create_tensor(nullptr, n, ne, llama_model_loader::TENSOR_SKIP);
-        if (!model.nt_exact_map.empty()) {
-            LLAMA_LOG_INFO("%s: NT exact columns for %zu of %zu IQ4_NT/IQ3_NT tensors (%zu companions of unused weights skipped)\n", __func__,
-                    model.nt_exact_map.size(), nt_weights.size(), orphans.size());
-        }
-    }
-    // Keep file mappings for deferred tables when the mmap path is off; what
-    // aliases vs copies is decided per tensor at load (dense copies under --no-mmap).
+    // Keep file mappings for deferred tables when the mmap path is off; the loader
+    // decides per tensor whether a weight is copied or aliased.
     bool keep_ple_mapping = false;
     const bool mmap_disabled = !ml.use_mmap; // --no-mmap / -rtr
     if (ml.defer_ple && !ml.ple_tensor_index.empty() && (!use_mmap_buffer || mmap_disabled)) {
         keep_ple_mapping = true;
         ml.use_mmap = true;
-        ml.defer_copy_dense = mmap_disabled && !ml.repack_tensors;
+        ml.defer_copy_dense = !ml.repack_tensors;
+        model.defer_ple_copies = !mmap_disabled;
         if (mmap_disabled && !ml.repack_tensors) {
-            LLAMA_LOG_WARN("%s: mmap is disabled (--no-mmap): file mappings are kept for %.2f GiB of deferred tables, dense weights are copied, not aliased\n",
+            LLAMA_LOG_WARN("%s: mmap is disabled: file mappings are kept for %.2f GiB of deferred tables\n",
                     __func__, ml.ple_tensor_index.deferred_bytes / 1024.0 / 1024.0 / 1024.0);
         } else {
             LLAMA_LOG_INFO("%s: keeping file mappings for %.2f GiB of deferred tables although the mmap buffer path is off\n",
@@ -5668,8 +5795,9 @@ static bool llm_load_tensors(
 
     bool defer_ple_mmap = ml.should_defer_ple_mmaps();
     if (defer_ple_mmap && use_mlock) {
-        LLAMA_LOG_WARN("%s: deferred per-layer token embedding disabled because mlock keeps mmap ranges resident\n", __func__);
-        defer_ple_mmap = false;
+        // Dense weights are mlocked; deferred sparse tables stay file-backed and unlocked
+        // so they can be shared through the page cache between instances.
+        LLAMA_LOG_INFO("%s: deferred sparse tables stay file-backed and are not mlocked\n", __func__);
     }
     if (ml.defer_ple && !ml.use_mmap && !ml.ple_tensor_index.empty()) {
         LLAMA_LOG_WARN("%s: --defer-ple had no effect: creating the tensors disabled mmap\n", __func__);
@@ -5703,7 +5831,7 @@ static bool llm_load_tensors(
 #endif
 
     // --dry-run skips MAP_POPULATE/WILLNEED — tensor data is never read.
-    ml.init_mappings(!defer_expert_mmap && !defer_ple_mmap && !dry_run
+    ml.init_mappings(!defer_expert_mmap && !dry_run
 #if defined(_WIN32)
         && !win_skip_bulk_prefetch
 #elif defined(GGML_USE_CUDA)
@@ -5721,6 +5849,10 @@ static bool llm_load_tensors(
             LLAMA_LOG_WARN("%s: deferred per-layer token embedding disabled because the model is mapped on huge pages\n", __func__);
             defer_ple_mmap = false;
         }
+    }
+    // Deferred experts already decide where these bytes live; keep them aliased.
+    if (defer_expert_mmap) {
+        ml.defer_copy_dense = false;
     }
     if (defer_ple_mmap && !dry_run) {
         LLAMA_LOG_INFO("%s: deferring %.2f GiB of sparse tables to the file\n", __func__,
@@ -5929,6 +6061,16 @@ static bool llm_load_tensors(
         }
     }
 
+#ifdef GGML_NUMA_SHARD
+    // Plan plain CPU buffers together; other host backends retain their own placement.
+    // Reading faults pages in, so shard must establish the policy before loading.
+    if (!dry_run && ggml_numa_shard_active()) {
+        if (!llama_numa_prepare_weight_load(model)) {
+            throw std::runtime_error("NUMA shard: weight placement before loading failed");
+        }
+    }
+#endif
+
     // load tensor data
     if (!dry_run) {
         for (auto & it : ctx_bufs) {
@@ -5968,7 +6110,7 @@ static bool llm_load_tensors(
 #if defined(_WIN32)
         // Bulk prefetch was skipped: warm file-aliased host ranges, deferred stay
         // cold, as does everything under explicit --no-mmap (fault on demand).
-        if (ml.use_mmap && !use_mlock && !ml.defer_copy_dense && win_skip_bulk_prefetch) {
+        if (ml.use_mmap && !use_mlock && (!mmap_disabled || ml.repack_tensors) && win_skip_bulk_prefetch) {
             struct host_range { uint32_t idx; size_t first; size_t last; };
             std::vector<host_range> host_ranges;
             for (auto & it : ctx_bufs) {
@@ -6015,7 +6157,7 @@ static bool llm_load_tensors(
         llm_prepare_openpangu_param_sinks(model);
     }
     if (model.arch == LLM_ARCH_GEMMA4) {
-        llm_scale_gate_inp_s(model, use_mmap_buffer);
+        llm_scale_gate_inp_s(model, use_mmap_buffer || keep_ple_mapping);
     }
     if (!dry_run && model.arch == LLM_ARCH_DORY) {
         llm_fold_dory_scales(model);
@@ -6026,6 +6168,9 @@ static bool llm_load_tensors(
     if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
                 llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
         llm_requantize_output_tensor(model, extra_output_type);
+    }
+    if (const auto & nt_dim0_tensors = cth->get_nt_dim0_tensors(); !dry_run && !nt_dim0_tensors.empty()) {
+        llm_process_nt_dim0_tensors(model, nt_dim0_tensors);
     }
 
     if (use_mmap_buffer || keep_ple_mapping) {
@@ -6148,6 +6293,18 @@ static bool llm_load_tensors(
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
+#ifdef GGML_NUMA_SHARD
+        // --numa shard copies the weights from owned (non-mmap) buffers after repacking
+        if (params.use_mmap && ggml_numa_shard_active()) {
+            LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
+            params.use_mmap = false;
+        }
+        // the node copies that replace the sharded weights are not locked
+        if (params.use_mlock && ggml_numa_shard_active()) {
+            LLAMA_LOG_ERROR("%s: NUMA shard: --mlock is not supported\n", __func__);
+            return -1;
+        }
+#endif
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,
                 params.repack_tensors, params.use_thp, params.merge_qkv, params.merge_up_gate_exps,
                 params.defer_experts,
@@ -6194,9 +6351,8 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             if (ml.ple_tensor_index.empty()) {
                 LLAMA_LOG_WARN("%s: --defer-ple had no effect: no per-layer token embedding or engram tables\n", __func__);
             } else if (!params.use_mmap) {
-                // Mappings are kept for deferred tables; dense handling depends
-                // on -rtr (see llm_load_tensors): copied under --no-mmap, aliased otherwise.
-                LLAMA_LOG_INFO("%s: mmap is disabled, file mappings will be kept for the deferred tables only\n", __func__);
+                // Mappings are kept for deferred tables; llm_load_tensors decides how dense weights load.
+                LLAMA_LOG_INFO("%s: mmap is disabled, file mappings will be kept for the deferred tables\n", __func__);
             }
 #else
             LLAMA_LOG_WARN("%s: deferred per-layer token embedding is only supported on Linux and Windows; ignoring defer_ple\n", __func__);
@@ -6363,27 +6519,12 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
 static constexpr llama_token DSV41_IMAGE_TOKEN_ID = 129264;
 
 static void llama_prefetch_rows(const llama_mmaps & mappings, const ggml_tensor * w, const int32_t * ids, int n) {
-#if defined(__linux__) || defined(__APPLE__)
     if (!w || !w->data || !w->buffer || !ggml_backend_buffer_is_host(w->buffer)) {
         return;
     }
-    const auto * mapping = llama_mapping_for_data(mappings, w->data);
-    if (!mapping || mapping->is_anonymous()) {
-        return;
+    if (const auto * mapping = llama_mapping_for_data(mappings, w->data)) {
+        mapping->prefetch_rows(w->data, w->nb[1], w->ne[1], ids, n);
     }
-    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-    for (int i = 0; i < n; ++i) {
-        const uintptr_t a     = (uintptr_t) w->data + (size_t) ids[i] * w->nb[1];
-        const uintptr_t first = a & ~(uintptr_t) (page - 1);
-        const uintptr_t last  = (a + w->nb[1] + page - 1) & ~(uintptr_t) (page - 1);
-        posix_madvise((void *) first, last - first, POSIX_MADV_WILLNEED);
-    }
-#else
-    GGML_UNUSED(mappings);
-    GGML_UNUSED(w);
-    GGML_UNUSED(ids);
-    GGML_UNUSED(n);
-#endif
 }
 
 // DeepSeek-V4.1 engram row indices for one engram layer: map every token through the
@@ -6954,6 +7095,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
 
         auto fill_bias = [&](int32_t i0, int32_t i1) {
+            std::vector<int> tmp(n_blocks, 0);
             for (int32_t i = i0; i < i1; ++i) {
                 ggml_half * cur_bias = dst_bias + (size_t) i * n_kv;
 
@@ -6979,6 +7121,32 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     if (!vis) {
                         cur_bias[j] = h_boost;
                         --n_spare;
+                    }
+                }
+
+                if (qsa.blk_mask) {
+                    int nbmask = (n_blocks + 31)/32;
+                    int nbstride = nbmask + r;
+                    GGML_ASSERT(qsa.blk_mask->ne[0] == nbstride && qsa.blk_mask->ne[1] == n_tokens && qsa.blk_mask->type == GGML_TYPE_I32);
+                    GGML_ASSERT(qsa.blk_mask->buffer && ggml_backend_buffer_is_host(qsa.blk_mask->buffer));
+                    auto mask = (uint32_t *)qsa.blk_mask->data + size_t(i)*nbstride;
+                    for (int k = 0; k < nbmask; ++k) mask[k] = 0;
+                    int iex = 0;
+                    for (int j = 0; j < n_kv; ++j) {
+                        int b = blk_of[j];
+                        if (cur_bias[j] == h_boost) {
+                            GGML_ASSERT(iex < r - 1);
+                            mask[nbmask + iex++] = j;
+                        }
+                        else if (cur_bias[j] == h_zero && b >= 0) ++tmp[b];
+                    }
+                    // Should not be needed, but just in case
+                    int last = n_kv - 1;
+                    for (; iex < r-1; ++iex) mask[nbmask + iex] = last--;
+                    for (int b = 0; b < n_blocks; ++b) {
+                        GGML_ASSERT(tmp[b] == 0 || tmp[b] == r);
+                        if (tmp[b] == r) mask[b >> 5] |= (1u << (b & 31));
+                        tmp[b] = 0;
                     }
                 }
             }
@@ -8698,6 +8866,12 @@ static int llama_decode_internal(
                 }
             }
         }
+        int n_uniq_pos = n_tokens;
+        if (lctx.model.arch == LLM_ARCH_QWEN4EXP && u_batch_pos) {
+            std::unordered_set<llama_pos> unique_pos;
+            for (int j = 0; j < n_tokens; ++j) unique_pos.insert(u_batch_pos[j]);
+            n_uniq_pos = unique_pos.size();
+        }
 
         llama_batch u_batch = {
             /* .n_tokens   = */ (int32_t) n_tokens,
@@ -8822,7 +8996,7 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
-        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
+        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash, n_uniq_pos)) {
             lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
 #if IK_PRINT_TIMING
@@ -8834,7 +9008,9 @@ static int llama_decode_internal(
             tim1 = ggml_time_us();
 #endif
 
+            lctx.n_uniq_pos = n_uniq_pos;
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
+            lctx.n_uniq_pos = 0;
             ckpt.conv_offset = -1;
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
@@ -8857,7 +9033,7 @@ static int llama_decode_internal(
                                       lctx.mtp_target_ctx != nullptr ? lctx.mtp_target_ctx->kv_self : lctx.kv_self;
                 prev = std::make_unique<llama_context::Prev>(llama_context::Prev{
                         (int)u_batch.all_seq_id, (int)lctx.n_outputs, (int)kv_self_used.n,
-                        (int)u_batch.n_tokens,
+                        (int)u_batch.n_tokens, n_uniq_pos,
                         kv_self_used.save_per_step_ssm, kv_self_used.ckpt.per_step_max_allocated,
                         cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
                         lctx.swa_window_view.w_view,
@@ -9674,6 +9850,8 @@ static bool get_can_shift(const struct llama_context & lctx) {
     no_shift = no_shift || lctx.model.hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE;
     // build_k_shift views n_ctx rows per layer, but a compacted layer holds only its window rows
     no_shift = no_shift || lctx.kv_self.any_compacted();
+    // position-strict recurrent caches cannot be re-positioned by a K-shift
+    no_shift = no_shift || lctx.kv_self.conv_state_position_strict || lctx.kv_self.s_l_position_strict;
     return !no_shift;
 }
 
@@ -9701,6 +9879,11 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
 
             llama_graph_compute(lctx, gf, lctx.cparams.n_threads);
 
+#ifdef GGML_NUMA_SHARD
+            // the K-shift rotates k_l in place, bypassing the graph copy replication: update the node copies
+            llama_numa_resync_kv(lctx.kv_self, false);
+
+#endif
             need_reserve = true;
         }
 
@@ -10397,6 +10580,12 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
         }
     }
     if (!needs_repack) return;
+#ifdef GGML_NUMA_SHARD
+    if (ggml_numa_shard_active() && !model.numa_copy_bufs.empty()) {
+        GGML_ABORT("--numa shard: up/gate expert repacking requested after the weights were sharded; "
+                   "create a single context per model");
+    }
+#endif
 
     std::vector<char> aux_buffer_up, aux_buffer_gate, aux_buffer_up_gate;
     for (int il = 0; il < int(model.layers.size()); ++il) {
@@ -10688,6 +10877,11 @@ struct llama_context * llama_init_from_model(
         llama_free(ctx);
         return nullptr;
     }
+    if (model->arch == LLM_ARCH_KIMI_K3 && model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
+        LLAMA_LOG_ERROR("%s: Kimi-K3 does not support split mode 'graph'; use split mode 'layer'\n", __func__);
+        llama_free(ctx);
+        return nullptr;
+    }
     cparams.prefetch_experts = params.prefetch_experts;
     cparams.k_cache_hadamard = params.k_cache_hadamard;
     cparams.v_cache_hadamard = params.v_cache_hadamard;
@@ -10800,6 +10994,8 @@ struct llama_context * llama_init_from_model(
     if (params.seed == LLAMA_DEFAULT_SEED) {
         params.seed = time(NULL);
     }
+
+    cparams.mla_attn = llama_fix_mla_attn(*model, cparams.mla_attn, cparams.flash_attn);
 
     if (!model->is_mla_model() && cparams.mla_attn != 0) {
         cparams.mla_attn = 0;
@@ -11260,7 +11456,24 @@ struct llama_context * llama_init_from_model(
                 LLAMA_LOG_INFO("%s: pipeline parallelism enabled (n_copies=%d)\n", __func__, ggml_backend_sched_get_n_copies(ctx->sched));
             }
 
+#ifdef GGML_NUMA_SHARD
+            if (ggml_numa_shard_active() && (cparams.prefetch_experts || cparams.moe_cache_size > 0)) {
+                LLAMA_LOG_ERROR("%s: --numa shard does not support expert prefetch or the MoE cache\n", __func__);
+                llama_free(ctx);
+                return nullptr;
+            }
+
+#endif
             llama_repack_up_gate_exps(*ctx);
+#ifdef GGML_NUMA_SHARD
+
+            // --numa shard: place the (now final) weights before building graphs
+            if (!llama_numa_place_weights(ctx->model)) {
+                LLAMA_LOG_ERROR("%s: NUMA shard placement of the model weights failed\n", __func__);
+                llama_free(ctx);
+                return nullptr;
+            }
+#endif
 
             if (cparams.moe_cache_size > 0) {
                 try {
@@ -11630,6 +11843,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_JAIS:
+        case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_GLM5NEXT:
         case LLM_ARCH_GLM5NEXT_DASHED:
         case LLM_ARCH_RAON1_NANO:
@@ -12906,7 +13120,7 @@ static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens)
     return true;
 }
 
-static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens) {
+static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
     if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_LFM2) {
         return ckpt_type.type == LLAMA_CHECKPOINT_SPEC && kv.checkpoint_alloc_shadows(ckpt_type) &&
             alloc_conv_windows(kv, model.hparams.n_shortconv_l_cache - 1, max_tokens);
@@ -12952,7 +13166,7 @@ static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & mode
     }
 
 
-    if (!kv.per_step_alloc(model, max_tokens)) {
+    if (!kv.per_step_alloc(model, max_tokens, n_threads)) {
         kv.save_per_step_ssm = false;
         return false;
     }
@@ -13076,7 +13290,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     const auto prepare_per_step = [&]() {
         return is_dsv4
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_PER_STEP, max_tokens)
-            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens);
+            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
     };
     const auto prepare_gpu_fallback = [&]() {
         // the standard Mamba-2 layout keeps the conv window in k_l; checkpoint_alloc_shadows
@@ -14394,6 +14608,11 @@ struct llama_data_read {
                 LLAMA_LOG_ERROR("%s: failed to find available cells in kv cache\n", __func__);
                 return false;
             }
+            if (kv_self.recurrent) {
+                // llama_kv_cache_find_slot() leaves seq_id bookkeeping to llama_set_inputs(),
+                // but restored state has no input batch to do that.
+                kv_self.cells[dest_seq_id].seq_id.insert(dest_seq_id);
+            }
             if (disordered) {
                 kv_self.cells_disordered = true;
             }
@@ -15155,6 +15374,10 @@ struct llama_data_read {
                 }
             }
         }
+#ifdef GGML_NUMA_SHARD
+        // the restore wrote node 0's KV copy directly: update the other nodes' copies
+        llama_numa_resync_kv(kv_self, true);
+#endif
         return true;
     }
 
@@ -16757,14 +16980,18 @@ static int32_t llama_chat_apply_template_internal(
         // IBM Granite template
         for (const auto & message : chat) {
             std::string role(message->role);
+            const bool tool_call = role == "assistant_tool_call";
+            if (tool_call) {
+                role = "assistant";
+            }
             ss << "<|start_of_role|>" << role << "<|end_of_role|>";
-            if (role == "assistant_tool_call") {
+            if (tool_call) {
                 ss << "<|tool_call|>";
             }
             ss << message->content << "<|end_of_text|>\n";
         }
         if (add_ass) {
-            ss << "<|start_of_role|>assistant<|end_of_role|>\n";
+            ss << "<|start_of_role|>assistant<|end_of_role|>";
         }
     } else if (tmpl == LLM_CHAT_TEMPLATE_GIGACHAT) {
         // GigaChat template

@@ -56,7 +56,7 @@ struct llama_model_loader {
     bool merge_up_gate_exps = false;
     bool defer_experts = false;
     bool defer_ple = false;
-    // Explicit --no-mmap with deferred tables: copy dense weights out, alias deferred only.
+    // Deferred tables keep their mappings while the mmap buffer is off: copy dense weights out.
     bool defer_copy_dense = false;
     std::vector<ggml_backend_buffer_type_t> integrated_bufts;
     // Lazy-loader bookkeeping: mutable so const load_data_for can skip a
@@ -274,6 +274,7 @@ struct create_tensors_helper_interface {
     virtual bool create_tensors() = 0;
     virtual std::map<ggml_backend_buffer_type_t, ggml_context *> & get_ctx_map() = 0;
     virtual size_t get_ctx_size() const = 0;
+    virtual const std::vector<ggml_tensor *> & get_nt_dim0_tensors() const = 0;
 
     static std::unique_ptr<create_tensors_helper_interface> instance(llama_model_loader & ml, llama_model & model);
 };

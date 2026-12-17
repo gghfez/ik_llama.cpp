@@ -89,6 +89,8 @@ struct post_norm_data {
     float         f_rms_eps;
 };
 
+// MLA pp layout: cache rows are [n_extra (RoPE) | kv_lora_rank (latent)],
+// and q uses the same channel order.
 struct mla_pp_params {
     ggml_cgraph * gf = nullptr;
     int il = -1;
@@ -538,6 +540,7 @@ struct llm_build_context {
 
     ggml_cgraph * build_bailingmoe2();
     ggml_cgraph * build_bailingmoe3();
+    ggml_cgraph * build_kimi_k3();
     ggml_cgraph * build_glm5next();
     ggml_cgraph * build_raon1();
     ggml_cgraph * build_raon1nano();
@@ -578,7 +581,7 @@ struct llm_build_context {
 
     //
     static ggml_tensor * llm_build_lora_mm(llama_context & lctx, ggml_context * ctx0,
-            ggml_tensor * w, ggml_tensor * cur);
+            ggml_tensor * w, ggml_tensor * cur, ggml_prec prec = GGML_PREC_DEFAULT);
 
     static ggml_tensor * llm_build_mm(const llama_model & model, ggml_context * ctx0,
             ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids = nullptr);

@@ -379,16 +379,10 @@ ggml_cgraph * llm_build_context::build_s_copy() {
 
     for (int il = 0; il < n_layer; ++il) {
         if (kv_self.recurrent) {
+            // pure recurrent layers keep the rolling conv state in k_l; the SSM state is in s_l below
             struct ggml_tensor * conv_states = ggml_reshape_2d(ctx0, kv_self.k_l[il], hparams.n_embd_k_s(), kv_self.size);
-            struct ggml_tensor * ssm_states  = ggml_reshape_2d(ctx0, kv_self.v_l[il], hparams.n_embd_v_s(), kv_self.size);
-
             conv_states = ggml_get_rows(ctx0, conv_states, state_copy);
-            ssm_states  = ggml_get_rows(ctx0,  ssm_states, state_copy);
-
-            // TODO: name the intermediate tensors with cb()
-
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_states, kv_self.k_l[il]));
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0,  ssm_states, kv_self.v_l[il]));
         }
 
         if (kv_self.s_l.size() > (size_t) il && kv_self.s_l[il] != nullptr) {
@@ -1167,7 +1161,7 @@ static llama_model::nt_exact llm_nt_exact_cols(ggml_context * ctx, const llama_m
         ggml_set_name(v, t->name);
         return v;
     };
-    return { view(ex->cols), view(ex->vals) };
+    return { view(ex->cols), view(ex->vals), {}, {} };
 }
 
 ggml_tensor * llm_build_context::llm_build_mm(const llama_model & model, ggml_context * ctx0,
@@ -1183,7 +1177,8 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         struct llama_context & lctx,
          struct ggml_context * ctx0,
           struct ggml_tensor * w,
-          struct ggml_tensor * cur) {
+          struct ggml_tensor * cur,
+                ggml_prec prec) {
     struct ggml_tensor * cur_mm = cur;
     if (auto rot = lctx.model.hadamard_rotation(w); rot != nullptr) {
         // several folded weights consume the same input activation; rotate it once per graph.
@@ -1198,7 +1193,13 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
             lctx.hadamard_memo[memo_key] = cur_mm;
         }
     }
-    struct ggml_tensor * res = llm_build_mm(lctx.model, ctx0, w, cur_mm);
+    struct ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    if (prec != GGML_PREC_DEFAULT) {
+        ggml_mul_mat_set_prec(res, prec);
+    }
+    if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, nullptr);
+    }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1326,12 +1327,20 @@ ggml_tensor * llm_build_context::build_mla_output_gate(
         int il,
         const llm_build_cb & cb) {
     auto gate = llm_build_lora_mm(lctx, ctx0, gate_w, input);
-    gate = ggml_reshape_3d(ctx0, gate, 1, n_head, output->ne[1]);
     cb(gate, "attn_gate", il);
 
-    output = ggml_reshape_3d(ctx0, output, head_dim, n_head, output->ne[1]);
-    output = ggml_fused_mul_unary(ctx0, gate, output, GGML_UNARY_OP_SIGMOID);
-    output = ggml_reshape_2d(ctx0, output, head_dim * n_head, output->ne[2]);
+    if (gate->ne[0] == n_head) {
+        // one gate scalar per head
+        gate = ggml_reshape_3d(ctx0, gate, 1, n_head, output->ne[1]);
+        output = ggml_reshape_3d(ctx0, output, head_dim, n_head, output->ne[1]);
+        output = ggml_fused_mul_unary(ctx0, gate, output, GGML_UNARY_OP_SIGMOID);
+        output = ggml_reshape_2d(ctx0, output, head_dim * n_head, output->ne[2]);
+    } else {
+        // one gate scalar per attention output element (Kimi-K3)
+        GGML_ASSERT(gate->ne[0] == head_dim * n_head);
+        gate = ggml_sigmoid(ctx0, gate);
+        output = ggml_mul(ctx0, output, gate);
+    }
     cb(output, "attn_gated", il);
     return output;
 }
@@ -1515,6 +1524,11 @@ static ggml_tensor * build_situ_activation(
 }
 }
 
+// GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators.
+static inline ggml_prec llm_build_ffn_prec(const llama_model & model) {
+    return model.arch == LLM_ARCH_GLM4 || model.arch == LLM_ARCH_GLM4_MOE ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
+}
+
 ggml_tensor * llm_build_context::llm_build_ffn(
         ggml_context * ctx,
        llama_context & lctx,
@@ -1573,23 +1587,25 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 cur->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
             }
             if (can_fuse_up_gate(split_u, split_g)) {
-                cur = ggml_fused_up_gate(ctx, split_u, split_g, cur, unary_op);
-                cb(cur, "ffn_up_gate", il_cb);
-                *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
-                *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
-                *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
+                if (lctx.model.nt_exact_cols(split_u) || lctx.model.nt_exact_cols(split_g)) {
+                    auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
+                    auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
+                    cur = ggml_fused_mul_unary(ctx, gate_cur, up_cur, unary_op);
+                } else {
+                    cur = ggml_fused_up_gate(ctx, split_u, split_g, cur, unary_op);
+                    cb(cur, "ffn_up_gate", il_cb);
+                    *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
+                    *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
+                    *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
+                }
             } else {
                 auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
                 auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
                 cur = ggml_swiglu_oai(ctx, gate_cur, up_cur, 1.702f, 7.0f);
                 cb(cur, "ffn_swiglu_oai", il_cb);
             }
-            cur = llm_build_lora_mm(lctx, ctx, split_d, cur);
+            cur = llm_build_lora_mm(lctx, ctx, split_d, cur, llm_build_ffn_prec(lctx.model));
             cb(cur, "ffn_down", il_cb);
-            if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-            }
             if (cur->ne[1] > 32 && lctx.cparams.reduce_type != GGML_TYPE_F32) {
                 cur = ggml_cast(ctx, cur, lctx.cparams.reduce_type);
             }
@@ -1636,8 +1652,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         cur = ggml_cast(ctx, cur, GGML_TYPE_F32);
     }
 
-    // the fused up/gate op consumes the activation as-is; Hadamard-folded (Prism) weights need
-    // their activation transform, which is only applied by llm_build_lora_mm -> keep them separate
+    // the fused up/gate op consumes the activation as-is, so apply the Hadamard transform for
+    // Hadamard-folded (Prism) up/gate weights before it
     if (lctx.cparams.fused_up_gate && !lctx.model.nt_exact_cols(up) && !lctx.model.nt_exact_cols(gate) &&
         up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
@@ -1663,15 +1679,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
             *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
             if (down) {
-                if (auto hadamard_d = lctx.model.hadamard_rotation(down); hadamard_d != nullptr) {
-                    cur = llm_build_hadamard_rotate(ctx, cur, *hadamard_d, false, true);
-                }
-                cur = llm_build_lora_mm(lctx, ctx, down, cur);
+                cur = llm_build_lora_mm(lctx, ctx, down, cur, llm_build_ffn_prec(lctx.model));
                 cb(cur, "ffn_down", il);
-                if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                    // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-                }
             }
             if (down_b) {
                 cur = ggml_add(ctx, cur, down_b);
@@ -1823,11 +1832,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     }
 
     if (down) {
-        cur = llm_build_lora_mm(lctx, ctx, down, cur);
-        if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-        }
+        cur = llm_build_lora_mm(lctx, ctx, down, cur, llm_build_ffn_prec(lctx.model));
     }
 
     if (down_b) {
@@ -3138,11 +3143,7 @@ static ggml_tensor * llm_build_kqv(
     ggml_build_forward_expand(graph, cur);
 
     if (wo) {
-        cur = llm_build_context::llm_build_lora_mm(lctx, ctx, wo, cur);
-        if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-        }
+        cur = llm_build_context::llm_build_lora_mm(lctx, ctx, wo, cur, llm_build_ffn_prec(lctx.model));
     }
 
     if (wo_b) {
@@ -4004,6 +4005,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
             {
                 result = llm.build_bailingmoe3();
             } break;
+        case LLM_ARCH_KIMI_K3:
+            {
+                result = llm.build_kimi_k3();
+            } break;
         case LLM_ARCH_GLM5NEXT:
             {
                 result = llm.build_glm5next();
@@ -4399,11 +4404,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                     }
                 }
 
-                cur = llm_build_lora_mm(lctx, ctx0, split_wo, cur);
-                if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                    // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-                }
+                cur = llm_build_lora_mm(lctx, ctx0, split_wo, cur, llm_build_ffn_prec(lctx.model));
                 cb(cur, "kqv_wo", il_cb);
                 if (!output_bias_added && bo) {
                     cur = ggml_add(ctx0, cur, bo->splits[id]);
