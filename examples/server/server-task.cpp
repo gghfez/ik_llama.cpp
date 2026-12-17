@@ -402,8 +402,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_final() {
         {"id", oaicompat_cmpl_id}
     };
 
-    if (data.contains("jlens_probabilities")) {
-        res["jlens_probabilities"] = data.at("jlens_probabilities");
+    for (const char * key : { "jlens_probabilities", "jlens_prompt_probabilities", "jlens_media" }) {
+        if (data.contains(key)) {
+            res[key] = data.at(key);
+        }
     }
 
     // extra fields for debugging purposes
@@ -468,6 +470,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     }
     if (timings.prompt_n >= 0) {
         deltas.back().push_back({ "timings", timings.to_json() });
+    }
+    for (const char * key : { "jlens_prompt_probabilities", "jlens_media" }) {
+        if (data.contains(key)) {
+            deltas.back()[key] = data.at(key);
+        }
     }
     // extra fields for debugging purposes
     if (verbose && !deltas.empty()) {
