@@ -1646,7 +1646,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     if (ffn_norm) {
         auto the_ffn_norm = ffn_norm->extra ? ((ggml_split_tensor_t *)ffn_norm->extra)->splits[lctx.model.main_gpu] : ffn_norm;
         cur = llm_build_norm(ctx, cur, lctx.model.hparams, the_ffn_norm, NULL, is_norm ? LLM_NORM : LLM_NORM_RMS, cb, il);
-        cb(input, "ffn_norm", il);
+        cb(cur, "ffn_norm", il);
     }
     if (cur->type != GGML_TYPE_F32) {
         cur = ggml_cast(ctx, cur, GGML_TYPE_F32);
