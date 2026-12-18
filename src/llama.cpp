@@ -11944,6 +11944,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
         case LLM_ARCH_SPARK2_5:
+        case LLM_ARCH_RELIC:
         case LLM_ARCH_DORY:
             return LLAMA_ROPE_TYPE_NEOX;
 

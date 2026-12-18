@@ -7372,6 +7372,7 @@ bool create_tensors_helper::create_tensors() {
             use_mmap_buffer = create_qwen2_moe_tensors(tn); break;
         case LLM_ARCH_QWEN3:
         case LLM_ARCH_QWEN3VL:
+        case LLM_ARCH_RELIC:
             use_mmap_buffer = create_qwen3_tensors(tn); break;
         case LLM_ARCH_QWEN3MOE:
         case LLM_ARCH_QWEN3VLMOE:

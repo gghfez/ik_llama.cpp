@@ -1637,6 +1637,20 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN; break;
                 }
             } break;
+        case LLM_ARCH_RELIC:
+            {
+                // Relic-Y2K: Qwen3 block with a Gemma-style local/global schedule. SWA layers
+                // (listed in the pattern) use their own RoPE base; global layers use rope.freq_base.
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,          hparams.rope_freq_base_train_swa, false);
+
+                switch (hparams.n_layer) {
+                    case 50: model.type = e_model::MODEL_20B; break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_GEMMA3:
             {
                 hparams.n_swa_pattern = 6;

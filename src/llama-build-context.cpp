@@ -4041,6 +4041,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
             {
                 result = llm.build_spark2_5();
             } break;
+        case LLM_ARCH_RELIC:
+            {
+                result = llm.build_relic();
+            } break;
         case LLM_ARCH_MISTRAL3:
             {
                 result = llm.build_mistral3();

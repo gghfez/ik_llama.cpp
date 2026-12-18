@@ -951,6 +951,9 @@ class Model:
         if chkhsh == "ccc2ef013c104be7bae2965776d611e1d7a8a2a9c547dd93a682c9a9fc80352e":
             # ref: https://huggingface.co/openai/gpt-oss-20b
             res = "gpt-4o"
+        if chkhsh == "3cf38efd6f790de87c7d3e13011317a2614120ad3fea535981509eef7e153699":
+            # ref: https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat (plain ByteLevel BPE, GPT-2 regex)
+            res = "gpt-2"
         if chkhsh == "0a766d034107bc736a3f2dc4968fd62e54a3570f1454443e0c5a4cc6bd7941ed":
             # ref: https://huggingface.co/XHToken/Spark-X2.5-1.7B
             res = "spark2_5"
@@ -2656,6 +2659,39 @@ class Qwen2MoeModel(Model):
 @Model.register("Qwen3ForCausalLM")
 class Qwen3Model(Qwen2Model):
     model_arch = gguf.MODEL_ARCH.QWEN3
+
+
+@Model.register("Y2kSwaForCausalLM", "RelicForCausalLM")
+class RelicModel(Qwen3Model):
+    """Relic-Y2K: Qwen3 weights with a Gemma-style local/global attention schedule.
+
+    Sliding layers attend to the last `sliding_window` tokens and use RoPE base
+    `rope_local_base_freq`; full layers attend globally and use `rope_theta`.
+    """
+    model_arch = gguf.MODEL_ARCH.RELIC
+
+    def set_gguf_parameters(self) -> None:
+        super().set_gguf_parameters()
+
+        hparams = self.hparams
+        layer_types = hparams["layer_types"]
+        if len(layer_types) != self.block_count:
+            raise ValueError(f"Relic layer_types length {len(layer_types)} != num_hidden_layers {self.block_count}")
+        if any(t not in ("sliding_attention", "full_attention") for t in layer_types):
+            raise ValueError(f"Relic has unsupported layer_types: {layer_types}")
+
+        self.gguf_writer.add_sliding_window(hparams["sliding_window"])
+        self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])
+
+        # The base class writes rope_freq_base from rope_theta (the global layers' base).
+        rope_local = hparams.get("rope_local_base_freq")
+        rope_params = hparams.get("rope_parameters") or {}  # transformers 5 layout
+        if hparams.get("rope_theta") is None:
+            rope_global = (rope_params.get("full_attention") or rope_params).get("rope_theta", 1_000_000.0)
+            self.gguf_writer.add_rope_freq_base(float(rope_global))
+        if rope_local is None:
+            rope_local = (rope_params.get("sliding_attention") or {}).get("rope_theta", 10_000.0)
+        self.gguf_writer.add_rope_freq_base_swa(float(rope_local))
 
 
 @Model.register("Qwen3MoeForCausalLM")

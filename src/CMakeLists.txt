@@ -153,6 +153,7 @@ add_library(llama
             graphs/build_minimaxm3.cpp
             graphs/build_smollm3.cpp
             graphs/build_spark2_5.cpp
+            graphs/build_relic.cpp
             )
 
 if (GGML_NUMA_SHARD)
