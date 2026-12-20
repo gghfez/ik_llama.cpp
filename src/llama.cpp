@@ -613,7 +613,6 @@ struct llama_context::Prev {
     int n_outputs;
     int n_kv;
     int n_tokens;
-    int n_unique_pos;
     int save_per_step_ssm;
     int per_step_max_allocated;
     llama_mtp_op_type mtp_op_type;
@@ -736,7 +735,7 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
     printf("    update_cache_copies() must have failed\n");
 }
 
-bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash, int n_uniq_pos) {
+bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
@@ -765,7 +764,6 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            kv_self_used.n == the_prev->n_kv &&
            n_outputs == the_prev->n_outputs &&
            u_batch.n_tokens == the_prev->n_tokens &&
-           n_uniq_pos == the_prev->n_unique_pos &&
            cparams.mtp_op_type == the_prev->mtp_op_type &&
            mtp_step_idx == the_prev->mtp_step_idx &&
            mtp_n_heads == the_prev->mtp_n_heads &&
@@ -1294,6 +1292,7 @@ static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
     return model.hparams.nextn_predict_layers > 0 &&
         (model.arch == LLM_ARCH_GLM_DSA ||
          model.arch == LLM_ARCH_GLM5NEXT ||
+         model.arch == LLM_ARCH_NEMOCHONK ||
          model.arch == LLM_ARCH_QWEN35MOE ||
          model.arch == LLM_ARCH_QWEN4EXP ||
          model.arch == LLM_ARCH_STEP35);
@@ -1529,7 +1528,8 @@ static bool llama_kv_cache_init(
         model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0;
     const bool has_minimax_m3_indexer =
         model.arch == LLM_ARCH_MINIMAX_M3 && cparams.dsa && hparams.indexer_block_size > 0;
-    if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer) {
+    const bool has_nemochonk_indexer = model.arch == LLM_ARCH_NEMOCHONK && hparams.indexer_head_size > 0;
+    if (has_glm_dsa_indexer || has_openpangu_dsa_indexer || has_qwen4exp_indexer || has_minimax_m3_indexer || has_nemochonk_indexer) {
         cache.kr_l.resize(n_layer, nullptr);
     }
     // GLM5NEXT keeps the pooled k-pool keys in kp_l, so that the graph pools only the pools that changed.
@@ -1793,11 +1793,14 @@ static bool llama_kv_cache_init(
                 cache.s_l[i] = s_ple;
             }
 
-            if (has_qwen4exp_indexer && hparams.is_qsa(i)) {
-                const uint32_t ratio = hparams.dsv4_compress_ratios[i];
+            const bool qsa = has_qwen4exp_indexer && hparams.is_qsa(i);
+            if (qsa || (has_nemochonk_indexer && hparams.indexer_is_full[i])) {
                 ggml_tensor * idxk = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, cache.rows(i));
                 ggml_format_name(idxk, "cache_kr_l%d", i);
                 cache.kr_l[i] = idxk;
+            }
+            if (qsa) {
+                const uint32_t ratio = hparams.dsv4_compress_ratios[i];
 
                 // Concurrent sequences may share cells but fork inside a block, so each
                 // sequence needs its own pooled blocks. The single-sequence layout is unchanged.
@@ -5116,6 +5119,9 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         const double kv_visits = loop_visits.empty() ? 1.0 : loop_visits[il];
         auto kv_size = kv_visits * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size + n_reserved, mla_attn, n_seq_max, flash_attn,
                                         swa_compress, (uint32_t) n_ubatch);
+        if (model.arch == LLM_ARCH_NEMOCHONK && result[il] == 0) {
+            kv_size = 0;
+        }
         LLAMA_LOG_INFO("Layer %2d: %9.2f, %9.2f, %9.2f   %9.2f  MiB\n", il, result[il]/1024./1024., kv_size/1024./1024., (result[il] + kv_size)/1024./1024., compute[il]/1024./1024.);
         max_compute = std::max(max_compute, compute[il]);
         tot_model += result[il];
@@ -7143,11 +7149,17 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     // Should not be needed, but just in case
                     int last = n_kv - 1;
                     for (; iex < r-1; ++iex) mask[nbmask + iex] = last--;
+                    bool partial = false;
+                    int n_ordinary = 0;
                     for (int b = 0; b < n_blocks; ++b) {
-                        GGML_ASSERT(tmp[b] == 0 || tmp[b] == r);
-                        if (tmp[b] == r) mask[b >> 5] |= (1u << (b & 31));
+                        if (tmp[b] > 0) {
+                            mask[b >> 5] |= (1u << (b & 31));
+                            partial |= tmp[b] < r;
+                            n_ordinary += tmp[b];
+                        }
                         tmp[b] = 0;
                     }
+                    mask[nbstride - 1] = partial || n_ordinary < qsa.top_k_cells;
                 }
             }
         };
@@ -8138,9 +8150,17 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_s_seq_qnext->buffer));
         int32_t * data = (int32_t *) lctx.inp_s_seq_qnext->data;
 
-        for (int64_t j = 0; j < n_tokens; ++j) {
-            // qwen3next and openPangu use a single local recurrent state slot.
-            data[j] = 0;
+        if (lctx.inp_s_seq_qnext->ne[0] > 1) {
+            float * mask = (float *) lctx.inp_s_mask->data;
+            for (int j = 0; j < n_tokens; ++j) {
+                data[j] = batch.seq_id[j][0];
+                mask[j] = batch.pos && batch.pos[j] == 0 ? 0.0f : 1.0f;
+            }
+        } else {
+            for (int64_t j = 0; j < n_tokens; ++j) {
+                // qwen3next and openPangu use a single local recurrent state slot.
+                data[j] = 0;
+            }
         }
     }
 
@@ -8573,6 +8593,8 @@ static void llama_glm5next_kpool_plan(llama_context & lctx, const llama_batch & 
 // return positive int on warning
 // return negative int on error
 //
+static int32_t llama_reserve_scheduler(llama_context & lctx);
+
 static int llama_decode_internal(
          llama_context & lctx,
            llama_batch   batch_all) { // TODO: rename back to batch
@@ -8615,7 +8637,7 @@ static int llama_decode_internal(
     uint32_t n_outputs_embd = 0;
     uint32_t n_outputs_prev_embd = 0;
 
-    const auto n_ubatch = cparams.n_ubatch;
+    uint32_t n_ubatch = cparams.n_ubatch;
 
     // TODO: simplify or deprecate
     std::vector<llama_pos> pos;
@@ -8866,12 +8888,6 @@ static int llama_decode_internal(
                 }
             }
         }
-        int n_uniq_pos = n_tokens;
-        if (lctx.model.arch == LLM_ARCH_QWEN4EXP && u_batch_pos) {
-            std::unordered_set<llama_pos> unique_pos;
-            for (int j = 0; j < n_tokens; ++j) unique_pos.insert(u_batch_pos[j]);
-            n_uniq_pos = unique_pos.size();
-        }
 
         llama_batch u_batch = {
             /* .n_tokens   = */ (int32_t) n_tokens,
@@ -8950,6 +8966,69 @@ static int llama_decode_internal(
         }
 
         // non-causal masks do not use the KV cache
+        uint32_t kv_head_before = kv_self.head;
+        uint32_t kv_used_before = kv_self.used;
+        uint32_t kv_used_max_before = kv_self.used_max;
+        uint32_t kv_n_before = kv_self.n;
+        bool kv_cells_disordered_before = kv_self.cells_disordered;
+        uint32_t kv_head_after_find = kv_self.head;
+        // Recurrent caches (Mamba) store one cell per sequence, not one per token.
+        // Save the touched sequence cells so rollback does not clear unrelated cells.
+        std::vector<std::pair<llama_seq_id, llama_pos>> kv_recurrent_before;
+        if (kv_self.recurrent && u_batch.n_seq_id && u_batch.seq_id) {
+            std::unordered_set<llama_seq_id> seen;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                for (int32_t j = 0; j < u_batch.n_seq_id[i]; ++j) {
+                    const llama_seq_id sid = u_batch.seq_id[i][j];
+                    if ((uint32_t) sid < kv_self.size && seen.insert(sid).second) {
+                        kv_recurrent_before.emplace_back(sid, kv_self.cells[sid].pos);
+                    }
+                }
+            }
+        }
+        auto rollback_kv = [&]() {
+            if (kv_self.recurrent) {
+                for (const auto & [sid, pos] : kv_recurrent_before) {
+                    kv_self.cells[sid].pos = pos;
+                }
+            } else {
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    auto & cell = kv_self.cells[kv_head_after_find + i];
+                    cell.pos = -1;
+                    cell.tok = -1;
+                    cell.seq_id.clear();
+                }
+            }
+            kv_self.head = kv_head_before;
+            kv_self.used = kv_used_before;
+            kv_self.used_max = kv_used_max_before;
+            kv_self.cells_disordered = kv_cells_disordered_before;
+            // Do not undo SWA compaction here: llama_kv_cache_compact_swa already moved
+            // the window rows in the cache, so restoring head_swa/pos_base_swa alone
+            // would leave the row map inconsistent with the data. The compacted state
+            // is valid for a retry of the same batch position.
+            kv_self.n = kv_n_before;
+        };
+        auto halve_ubatch = [&]() -> bool {
+            uint32_t min_ubatch = 1;
+            if (!cparams.causal_attn) {
+                min_ubatch = std::max<uint32_t>(min_ubatch, n_tokens_all);
+            }
+            if (llm_arch_is_dflash_family(model.arch)) {
+                const uint32_t qcap = cparams.dflash_query_capacity > 0
+                        ? cparams.dflash_query_capacity
+                        : std::max<uint32_t>(1, model.hparams.dflash_block_size);
+                min_ubatch = std::max<uint32_t>(min_ubatch, qcap);
+            }
+            if (lctx.cparams.n_ubatch <= min_ubatch) {
+                return false;
+            }
+            const uint32_t old_ubatch = lctx.cparams.n_ubatch;
+            lctx.cparams.n_ubatch = std::max<uint32_t>(min_ubatch, lctx.cparams.n_ubatch / 2);
+            n_ubatch = lctx.cparams.n_ubatch;
+            LLAMA_LOG_WARN("%s: halving n_ubatch %u -> %u\n", __func__, old_ubatch, n_ubatch);
+            return true;
+        };
         if (hparams.causal_attn) {
             int32_t ret = llama_kv_cache_update(&lctx);
             if (ret != 0) {
@@ -8963,8 +9042,10 @@ static int llama_decode_internal(
             }
 
             if (!llama_kv_cache_find_slot(kv_self, u_batch)) {
-                return 1;
+                kv_self.head = kv_head_before;
+                return cur_token == 0 ? 1 : -1;
             }
+            kv_head_after_find = kv_self.head;
 
             if (!kv_self.recurrent) {
                 // a heuristic, to avoid attending the full cache if it is not yet utilized
@@ -8978,6 +9059,7 @@ static int llama_decode_internal(
             // must run before can_reuse_graph()
             llama_kv_cache_compact_swa(lctx, u_batch.n_tokens, cur_token == 0 ? n_tokens_all : 0);
             if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, u_batch, false, false)) {
+                rollback_kv();
                 return GGML_STATUS_FAILED;
             }
             llama_glm5next_kpool_plan(lctx, u_batch);
@@ -8996,7 +9078,7 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
-        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash, n_uniq_pos)) {
+        if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
             lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
 #if IK_PRINT_TIMING
@@ -9008,9 +9090,7 @@ static int llama_decode_internal(
             tim1 = ggml_time_us();
 #endif
 
-            lctx.n_uniq_pos = n_uniq_pos;
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
-            lctx.n_uniq_pos = 0;
             ckpt.conv_offset = -1;
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
@@ -9023,7 +9103,19 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
             tim1 = ggml_time_us();
 #endif
-            ggml_backend_sched_alloc_graph(lctx.sched, gf);
+            if (!ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                rollback_kv();
+                // Retry this ubatch with a smaller n_ubatch. Earlier ubatches of this
+                // call are already committed, so the caller must not replay the batch.
+                // The next iteration rebuilds the graph and lets the scheduler reserve
+                // for that graph instead of a worst-case one.
+                if (halve_ubatch()) {
+                    n_ubatch = lctx.cparams.n_ubatch;
+                    continue;
+                }
+                return -1;
+            }
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
             printf("sched_alloc_graph(...): %d us\n", int(tim2-tim1));
@@ -9033,7 +9125,7 @@ static int llama_decode_internal(
                                       lctx.mtp_target_ctx != nullptr ? lctx.mtp_target_ctx->kv_self : lctx.kv_self;
                 prev = std::make_unique<llama_context::Prev>(llama_context::Prev{
                         (int)u_batch.all_seq_id, (int)lctx.n_outputs, (int)kv_self_used.n,
-                        (int)u_batch.n_tokens, n_uniq_pos,
+                        (int)u_batch.n_tokens,
                         kv_self_used.save_per_step_ssm, kv_self_used.ckpt.per_step_max_allocated,
                         cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
                         lctx.swa_window_view.w_view,
@@ -9136,7 +9228,17 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
-        llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
+        try {
+            llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
+            // A failure in the middle of the graph may have already updated
+            // in-place state (recurrent SSM/conv state, partially written KV rows),
+            // so do not retry the ubatch. Roll back the cell bookkeeping and report
+            // an error to the caller.
+            rollback_kv();
+            return -1;
+        }
 
         if (llm_arch_is_dsv4(lctx.model.arch) &&
             llama_dsv4_per_step_capture_active(lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 }) &&
@@ -9855,6 +9957,40 @@ static bool get_can_shift(const struct llama_context & lctx) {
     return !no_shift;
 }
 
+static int32_t llama_reserve_scheduler(llama_context & lctx) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        int n_tokens = (int) std::min(lctx.cparams.n_ctx, lctx.cparams.n_ubatch);
+        if (llm_arch_is_dflash_family(lctx.model.arch)) {
+            n_tokens = std::min(n_tokens, (int) lctx.model.hparams.dflash_block_size);
+        }
+        if (lctx.cparams.mtp_op_type == MTP_OP_DRAFT_GEN) {
+            n_tokens = 1;
+        }
+        int n_past = lctx.cparams.n_ctx - n_tokens;
+        llama_token token = llama_token_bos(&lctx.model);
+        llama_batch reserve_batch = llama_batch_get_one(&token, n_tokens, n_past, 0);
+        if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, reserve_batch, false, true)) {
+            return GGML_STATUS_FAILED;
+        }
+        ggml_cgraph * gf = llm_build_context::llama_build_graph(lctx, reserve_batch, true, lctx.cparams.worst_graph_tokens);
+        if (gf == nullptr) {
+            return GGML_STATUS_FAILED;
+        }
+        lctx.reset_scheduler();
+        if (ggml_backend_sched_reserve(lctx.sched, gf)) {
+            return 0;
+        }
+        LLAMA_LOG_WARN("%s: failed to allocate compute buffers with n_ubatch=%d, halving\n",
+                __func__, (int) lctx.cparams.n_ubatch);
+        if (lctx.cparams.n_ubatch <= 1) {
+            break;
+        }
+        lctx.cparams.n_ubatch = std::max<uint32_t>(1, lctx.cparams.n_ubatch / 2);
+    }
+    lctx.reset_scheduler();
+    return -1;
+}
+
 static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
     bool need_reserve = false;
 
@@ -9933,34 +10069,9 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
         lctx.kv_self.do_defrag = false;
     }
 
-    // reserve a worst case graph again
+    // reserve a worst case graph again; halve n_ubatch and retry on failure
     if (need_reserve) {
-        // TODO: extract to a function
-        // build worst-case graph
-        int n_tokens = (int)std::min(lctx.cparams.n_ctx, lctx.cparams.n_ubatch);
-        if (llm_arch_is_dflash_family(lctx.model.arch)) {
-            n_tokens = std::min(n_tokens, (int) lctx.model.hparams.dflash_block_size);
-        }
-        // MTP draft generation consumes one token and one hidden-state vector per decode step.
-        if (lctx.cparams.mtp_op_type == MTP_OP_DRAFT_GEN) {
-            n_tokens = 1;
-        }
-        int n_past = lctx.cparams.n_ctx - n_tokens;
-        llama_token token = llama_token_bos(&lctx.model); // not actually used by llama_build_graph, but required to choose between token and embedding inputs graph
-        llama_batch reserve_batch = llama_batch_get_one(&token, n_tokens, n_past, 0);
-        if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, reserve_batch, false, true)) {
-            return GGML_STATUS_FAILED;
-        }
-        ggml_cgraph * gf = llm_build_context::llama_build_graph(lctx, reserve_batch, true, lctx.cparams.worst_graph_tokens);
-        if (gf == nullptr) {
-            return GGML_STATUS_FAILED;
-        }
-
-        // initialize scheduler with the worst-case graph
-        lctx.reset_scheduler();
-        if (!ggml_backend_sched_reserve(lctx.sched, gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
-        }
+        return llama_reserve_scheduler(lctx);
     }
     return 0;
 }
@@ -10081,7 +10192,8 @@ static void llama_lora_adapter_init_internal(struct llama_model * model, const c
         struct ggml_context * dev_ctx = get_ctx_for_buft(ggml_backend_buffer_get_type(
                 model_tensor->buffer ? model_tensor->buffer : model_tensor->view_src->buffer));
         // validate tensor shape
-        if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1]) {
+        if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1] ||
+            model_tensor->ne[2] > w.a->ne[2] || model_tensor->ne[2] > w.b->ne[2]) {
             gguf_free(ctx_gguf);
             ggml_free(ctx);
             throw std::runtime_error("tensor '" + name + "' has incorrect shape");
@@ -10150,6 +10262,8 @@ int32_t llama_lora_adapter_set(
             struct llama_lora_adapter * adapter,
             float scale) {
     ctx->lora_adapters[adapter] = scale;
+    ctx->prev.reset();
+    ctx->prev_mtp.reset();
     return 0;
 }
 
@@ -10159,6 +10273,8 @@ int32_t llama_lora_adapter_remove(
     auto pos = ctx->lora_adapters.find(adapter);
     if (pos != ctx->lora_adapters.end()) {
         ctx->lora_adapters.erase(pos);
+        ctx->prev.reset();
+        ctx->prev_mtp.reset();
         return 0;
     }
     return -1;
@@ -10166,6 +10282,8 @@ int32_t llama_lora_adapter_remove(
 
 void llama_lora_adapter_clear(struct llama_context * ctx) {
     ctx->lora_adapters.clear();
+    ctx->prev.reset();
+    ctx->prev_mtp.reset();
 }
 
 void llama_lora_adapter_free(struct llama_lora_adapter * adapter) {
@@ -10676,6 +10794,12 @@ struct llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    if (model->arch == LLM_ARCH_NEMOCHONK && params.mtp_op_type == MTP_OP_NONE &&
+            llama_model_mtp_package(model) == LLAMA_MTP_PACKAGE_COMPANION) {
+        LLAMA_LOG_ERROR("%s: the model holds only the MTP layer, load the trunk and pass this file with -md\n", __func__);
+        return nullptr;
+    }
+
     if (params.moe_cache_size > 0) {
         if (model->fit) {
             LLAMA_LOG_ERROR("%s: MoE cache cannot be combined with --fit because fit does not reserve context-time cache memory\n", __func__);
@@ -11033,6 +11157,7 @@ struct llama_context * llama_init_from_model(
         model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_GEMMA4 &&
         model->arch != LLM_ARCH_GEMMA4_MTP && model->arch != LLM_ARCH_GLM_DSA &&
         model->arch != LLM_ARCH_GLM5NEXT &&
+        model->arch != LLM_ARCH_NEMOCHONK &&
         !llm_arch_is_dsv4(model->arch) &&
         model->arch != LLM_ARCH_STEP35 &&
         model->arch != LLM_ARCH_GEMMA4_ASSISTANT &&
@@ -11526,6 +11651,25 @@ struct llama_context * llama_init_from_model(
                 }
             }
 
+            if (model->arch == LLM_ARCH_NEMOCHONK && cparams.mtp_op_type == MTP_OP_NONE &&
+                    cparams.n_seq_max > 1 && n_tokens > 1) {
+                const int n_seqs = std::min(n_tokens, (int) cparams.n_seq_max);
+                llama_batch batch = llama_batch_init(n_seqs, 0, 1);
+                batch.n_tokens = n_seqs;
+                for (int i = 0; i < n_seqs; ++i) {
+                    batch.pos[i] = n_past;
+                    batch.n_seq_id[i] = 1;
+                    batch.seq_id[i][0] = i;
+                }
+                gf = llm_build_context::llama_build_graph(*ctx, batch, true, cparams.worst_graph_tokens);
+                llama_batch_free(batch);
+                if (!gf || !ggml_backend_sched_reserve(ctx->sched, gf)) {
+                    LLAMA_LOG_ERROR("%s: failed to reserve the NemoChonk multi-sequence graph\n", __func__);
+                    llama_free(ctx);
+                    return nullptr;
+                }
+            }
+
             for (size_t i = 0; i < ctx->backends.size(); i++) {
                 ggml_backend_t backend = ctx->backends[i];
                 ggml_backend_buffer_type_t buft = backend_buft[i];
@@ -11831,6 +11975,7 @@ const struct llama_vocab* llama_get_model_vocab(const struct llama_model* model)
 enum llama_rope_type llama_rope_type(const struct llama_model * model) {
     switch (model->arch) {
         // these models do not use RoPE
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_GPT2:
         case LLM_ARCH_GPTJ:
         case LLM_ARCH_MPT:

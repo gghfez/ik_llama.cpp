@@ -21,6 +21,7 @@
 #endif
 
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -188,8 +189,9 @@ struct clip_hparams {
     int32_t projection_dim = 0;
     int32_t n_head = 0;
     int32_t n_layer = 0;
-    // idefics3
+    // idefics3, pixtral
     int32_t image_longest_edge = 0;
+    bool image_resize_bicubic_opencv = false;
     int32_t image_min_pixels = -1;
     int32_t image_max_pixels = -1;
     int32_t n_merge = 0; // number of patch merges **per-side**
@@ -241,6 +243,8 @@ struct clip_hparams {
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
+    int32_t model_image_max_tokens = -1;
+
     void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
         const int cur_merge = n_merge == 0 ? 1 : n_merge;
         const int patch_area = patch_size * patch_size * cur_merge * cur_merge;
@@ -256,6 +260,24 @@ struct clip_hparams {
         warmup_image_size = n_tok_per_side * patch_size * cur_merge;
         // TODO: support warmup size for custom token numbers
     }
+
+
+    void set_default_max_tokens(int n_tokens) {
+        GGML_ASSERT(n_tokens > 0);
+        const int merge      = std::max(1, n_merge);
+        const int patch_area = patch_size * patch_size * merge * merge;
+        if (custom_image_max_tokens <= 0 && (image_max_pixels <= 0 || image_max_pixels > n_tokens * patch_area)) {
+            if (image_max_pixels > 0) {
+                model_image_max_tokens = image_max_pixels / patch_area;
+            }
+            image_max_pixels = n_tokens * patch_area;
+        }
+        image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+        const int n_max_tokens   = image_max_pixels > 0 ? image_max_pixels / patch_area : n_tokens;
+        const int n_tok_per_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n_max_tokens))));
+        warmup_image_size = n_tok_per_side * patch_size * merge;
+    }
+
 };
 
 struct clip_layer {
@@ -1957,6 +1979,8 @@ struct clip_graph {
         ggml_tensor * deepstack_features = nullptr;
         const int merge_factor = hparams.n_merge > 0 ? hparams.n_merge * hparams.n_merge : 4; // default 2x2=4 for qwen3vl
 
+        ggml_tensor * the_mask = nullptr;
+
         // loop over layers
         for (int il = 0; il < n_layer; il++) {
             auto & layer = model.layers[il];
@@ -1997,7 +2021,7 @@ struct clip_graph {
                 cb(Kcur, "Kcur_rope", il);
 
                 cur = build_attn(layer.o_w, layer.o_b,
-                    Qcur, Kcur, Vcur, nullptr, kq_scale, il);
+                    Qcur, Kcur, Vcur, nullptr, kq_scale, il, nullptr, &the_mask);
                 cb(cur, "attn_out", il);
             }
 
@@ -3787,7 +3811,16 @@ private:
             ggml_tensor * kq_mask,
             float kq_scale,
             int il,
-            ggml_tensor * sinks = nullptr) const {
+            ggml_tensor * sinks = nullptr,
+            ggml_tensor ** the_mask = nullptr) const {
+        constexpr int k_fa_padding = 256;
+        static const std::vector<std::pair<int,int>> k_supported_heads_cpu = {
+            {64, 64}, {96, 96}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
+            {192,128}, {576,512}, {320,256}};
+        static const std::vector<std::pair<int,int>> k_supported_heads_gpu = {
+            {64, 64}, {80, 80}, {96, 96}, {112, 112}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
+            {192, 128}, {576, 512}, {320, 256}};
+
         // these nodes are added to the graph together so that they are not reordered
         // by doing so, the number of splits in the graph is reduced
         ggml_build_forward_expand(gf, q_cur);
@@ -3795,18 +3828,134 @@ private:
         ggml_build_forward_expand(gf, v_cur);
 
         ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
-        //cb(q, "q", il);
 
         ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
-        //cb(k, "k", il);
+
+        int nkv = k->ne[1];
 
         ggml_tensor * cur;
 
+        bool fa_supported = false;
         if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+            auto & supported = k_cur->buffer && !ggml_backend_buffer_is_host(k_cur->buffer) ? k_supported_heads_gpu : k_supported_heads_cpu;
+            for (auto & [Dk, Dv] : supported) {
+                if (k_cur->ne[0] == Dk && v_cur->ne[0] == Dv) {
+                    fa_supported = true; break;
+                }
+            }
+        }
+        bool needs_nkv_padding = false;
+        if (fa_supported) {
+            if (k->ne[1] % k_fa_padding != 0) needs_nkv_padding = true;
+        }
+
+        auto pad_tensor = [ctx = ctx0, fa_stride = k_fa_padding] (ggml_tensor * t, int Dpad, bool is_kv) {
+            auto type = t->type;
+            auto ts = ggml_type_size(t->type);
+            if (type != GGML_TYPE_F32) {
+                t = ggml_reshape_4d_ext(ctx, t, GGML_TYPE_F32, t->ne[0]/sizeof(float)*ts, t->ne[1], t->ne[2], t->ne[3]);
+            }
+            int pad1 = 0;
+            if (is_kv && t->ne[1] % fa_stride != 0) {
+                pad1 = fa_stride*((t->ne[1] + fa_stride - 1)/fa_stride) - t->ne[1];
+            }
+            int pad0 = Dpad/sizeof(float)*ts - t->ne[0];
+            if (pad0 > 0 || pad1 > 0) {
+                t = ggml_pad(ctx, t, pad0, pad1, 0, 0);
+            }
+            if (type != GGML_TYPE_F32) {
+                t = ggml_reshape_4d_ext(ctx, t, type, Dpad, t->ne[1], t->ne[2], t->ne[3]);
+            }
+            return t;
+        };
+
+        auto pad_mask = [ctx = ctx0, nkv] (ggml_tensor * k, ggml_tensor * kq_mask, int neq1, int neq3) {
+            if (kq_mask) {
+                auto npad = k->ne[1] - kq_mask->ne[0];
+                if (npad > 0) {
+                    auto padding = ggml_new_tensor_4d(ctx, kq_mask->type, npad, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+                    padding = ggml_fill(ctx, padding, -INFINITY);
+                    kq_mask = ggml_concat(ctx, kq_mask, padding, 0);
+                }
+            } else if (k->ne[1] > nkv) {
+                auto on  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, neq1, 1, neq3);
+                auto off = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, k->ne[1] - nkv, neq1, 1, neq3);
+                on  = ggml_fill(ctx, on, 0);
+                off = ggml_fill(ctx, off, -INFINITY);
+                kq_mask = ggml_concat(ctx, on, off, 0);
+            }
+            if (kq_mask && kq_mask->ne[1] % 16 != 0) {
+                int nm1 = 16*((neq1 + 15)/16);
+                auto padding = ggml_new_tensor_4d(ctx, kq_mask->type, kq_mask->ne[0], nm1 - kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+                padding = ggml_fill(ctx, padding, -INFINITY);
+                kq_mask = ggml_concat(ctx, kq_mask, padding, 1);
+            }
+            return kq_mask;
+        };
+
+        bool done = false;
+        if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED && !fa_supported &&
+            !ggml_is_quantized(k_cur->type) &&
+            !ggml_is_quantized(v_cur->type) &&
+            !ggml_is_quantized(q_cur->type) &&
+            k_cur->ne[0] == v_cur->ne[0] && k_cur->ne[0] % sizeof(float) == 0) {
+            int Dpad = -1;
+            auto & supported = k_cur->buffer && !ggml_backend_buffer_is_host(k_cur->buffer) ? k_supported_heads_gpu : k_supported_heads_cpu;
+            for (auto & [Dk, Dv] : supported) {
+                if (Dk != Dv) continue;
+                if (Dk >= k_cur->ne[0]) {
+                    if (Dk < Dpad || Dpad < 0) Dpad = Dk;
+                }
+            }
+            if (Dpad > k_cur->ne[0]) {
+                auto v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
+                if (k->type != GGML_TYPE_F16) k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+                if (v->type != GGML_TYPE_F16) v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+                q = pad_tensor(q, Dpad, false);
+                k = pad_tensor(k, Dpad, true);
+                v = pad_tensor(v, Dpad, true);
+
+                if (k->ne[1] > nkv) {
+                    auto new_mask = the_mask ? *the_mask : nullptr;
+                    if (!new_mask) {
+                        new_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                        if (the_mask) *the_mask = new_mask;
+                    }
+                    kq_mask = new_mask;
+                }
+
+                cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+                if (sinks) {
+                    ggml_flash_attn_ext_add_sinks(cur, sinks);
+                }
+
+                auto view = ggml_view_4d(ctx0, cur, v_cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3], cur->nb[1], cur->nb[2], cur->nb[3], 0);
+                cur = ggml_cont(ctx0, view);
+                cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+                done = true;
+            }
+        }
+        if (!done) {
+        if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED && fa_supported) {
             ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
 
-            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
-            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+            if (k->type != GGML_TYPE_F16) k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+            if (v->type != GGML_TYPE_F16) v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+            if (kq_mask && kq_mask->type != GGML_TYPE_F16) kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
+
+            if (needs_nkv_padding) {
+                k = pad_tensor(k, k->ne[0], true);
+                v = pad_tensor(v, v->ne[0], true);
+                if (k->ne[1] > nkv) {
+                    auto new_mask = the_mask ? *the_mask : nullptr;
+                    if (!new_mask) {
+                        new_mask = pad_mask(k, kq_mask, q->ne[1], q->ne[3]);
+                        if (the_mask) *the_mask = new_mask;
+                    }
+                    kq_mask = new_mask;
+                }
+            }
 
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
             ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
@@ -3873,6 +4022,7 @@ private:
                 cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
                 cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*n_head, n_tokens);
             }
+        }
         }
 
         cb(cur, "kqv_out", il);
@@ -4316,7 +4466,6 @@ struct clip_model_loader {
         }
         model.modality = modality;
 
-
         // projector type
         std::string proj_type;
         {
@@ -4497,7 +4646,22 @@ struct clip_model_loader {
                         hparams.n_merge = 1; // the original pixtral does not use patch merging
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        hparams.set_limit_image_tokens(8, 1024);
+                        if (model.proj_type == PROJECTOR_TYPE_PIXTRAL) {
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            hparams.image_resize_bicubic_opencv = algo == "bicubic_opencv";
+                        }
+                        if (hparams.image_resize_bicubic_opencv) {
+                            get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge);
+                            if (hparams.image_longest_edge <= 0 || hparams.patch_size <= 0 || hparams.n_merge <= 0) {
+                                throw std::runtime_error("Invalid Pixtral image, patch or merge size");
+                            }
+                            const int step = hparams.patch_size * hparams.n_merge;
+                            const int side = CLIP_ALIGN(hparams.image_longest_edge, step) / step;
+                            hparams.set_limit_image_tokens(1, side * side);
+                        } else {
+                            hparams.set_limit_image_tokens(8, 1024);
+                        }
                         hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_KIMIVL:
@@ -4572,6 +4736,7 @@ struct clip_model_loader {
                         // ref: https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct/blob/main/preprocessor_config.json
                         hparams.set_limit_image_tokens(8, 4096);
                         hparams.set_warmup_n_tokens(46*46);
+                        hparams.set_default_max_tokens(46*46);
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
@@ -5901,6 +6066,83 @@ struct img_tool {
         }
     }
 
+    static void preprocess_pixtral(const clip_image_u8 & src, clip_image_f32 & dst, const clip_hparams & params) {
+        const int step = params.patch_size * params.n_merge;
+        const double ratio = double(std::max(src.nx, src.ny)) / params.image_longest_edge;
+        auto aligned = [&](int n) {
+            if (ratio > 1) {
+                n = std::max(1, int(std::nearbyint(n / ratio)));
+            }
+            return CLIP_ALIGN(n, step) / step;
+        };
+        const int min_tokens = params.image_min_pixels / (step * step);
+        const int max_tokens = params.image_max_pixels / (step * step);
+        auto [w, h] = calc_size_preserved_ratio({aligned(src.nx), aligned(src.ny)}, 1, min_tokens, max_tokens);
+        while (w * h < min_tokens || w * h > max_tokens) {
+            int & shorter = src.nx < src.ny ? w : h;
+            int & longer  = src.nx < src.ny ? h : w;
+            const int lo = (min_tokens + shorter - 1) / shorter;
+            const int hi = max_tokens / shorter;
+            if (lo <= hi) {
+                longer = std::clamp(longer, lo, hi);
+                break;
+            }
+            --shorter;
+        }
+        dst.nx = w * step;
+        dst.ny = h * step;
+        dst.buf.resize(3 * dst.nx * dst.ny);
+
+        struct cubic {
+            int index[4];
+            float weight[4];
+        };
+        auto taps = [](int i, int size, int target) {
+            const float pos = float((i + 0.5) * (double(size) / target) - 0.5);
+            const int base = int(std::floor(pos));
+            const float x = pos - base;
+            const float y = 1 - x;
+            const float a = -0.75f;
+            cubic t;
+            for (int k = 0; k < 4; ++k) {
+                t.index[k] = std::clamp(base + k - 1, 0, size - 1);
+            }
+            t.weight[0] = ((a * (x + 1) - 5*a) * (x + 1) + 8*a) * (x + 1) - 4*a;
+            t.weight[1] = ((a + 2) * x - (a + 3)) * x * x + 1;
+            t.weight[2] = ((a + 2) * y - (a + 3)) * y * y + 1;
+            t.weight[3] = 1 - t.weight[0] - t.weight[1] - t.weight[2];
+            return t;
+        };
+        std::vector<cubic> cols(dst.nx);
+        for (int x = 0; x < dst.nx; ++x) {
+            auto & col = cols[x];
+            col = taps(x, src.nx, dst.nx);
+            // OpenCV accumulates interior columns in a different order from replicated borders.
+            if (col.index[3] - col.index[0] == 3) {
+                std::swap(col.index[0], col.index[1]);
+                std::swap(col.weight[0], col.weight[1]);
+            }
+        }
+        for (int y = 0; y < dst.ny; ++y) {
+            const auto row = taps(y, src.ny, dst.ny);
+            for (int x = 0; x < dst.nx; ++x) {
+                const auto & col = cols[x];
+                for (int c = 0; c < 3; ++c) {
+                    float value = 0;
+                    for (int j = 3; j >= 0; --j) {
+                        const uint8_t * p = src.buf.data() + 3 * size_t(row.index[j]) * src.nx + c;
+                        float sum = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            sum += col.weight[k] * p[3 * col.index[k]];
+                        }
+                        value += row.weight[j] * sum;
+                    }
+                    dst.buf[3 * (y * dst.nx + x) + c] = (value / 255.0f - params.image_mean[c]) / params.image_std[c];
+                }
+            }
+        }
+    }
+
     // fill the image with a solid color
     static void fill(clip_image_u8 & img, const std::array<uint8_t, 3> & color) {
         for (size_t i = 0; i < img.buf.size(); i += 3) {
@@ -6571,6 +6813,12 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
         case PROJECTOR_TYPE_PIXTRAL:
         case PROJECTOR_TYPE_LIGHTONOCR:
             {
+                if (params.image_resize_bicubic_opencv) {
+                    clip_image_f32_ptr img_f32(clip_image_f32_init());
+                    img_tool::preprocess_pixtral(*img, *img_f32, params);
+                    res_imgs->entries.push_back(std::move(img_f32));
+                    break;
+                }
                 GGML_ASSERT(params.image_min_pixels > 0 && params.image_max_pixels > 0);
                 clip_image_u8 resized_image;
                 // the original pixtral model doesn't have n_merge
