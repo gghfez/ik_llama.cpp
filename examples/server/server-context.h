@@ -38,12 +38,17 @@ struct jlens_capture {
     std::vector<int32_t> row_pos;                 // batch row -> sequence position
     std::unordered_map<int, const std::vector<jlens_edit> *> edits; // seq id -> that slot's edits
     std::vector<float>   scratch;                 // staging buffer for the edited column span
+    long                 last_layer = -1;         // layer of the previous l_out seen this decode (repeats are per-device copies)
+    size_t               last_rows  = 0;          // rows_seen of that layer after its first copy
+    std::vector<uint8_t> raw;                     // f16/bf16 staging for l_out rows reduced in half precision
 
     // reset the cursors before each decode; the buffers keep their capacity
     void begin_decode(bool want_, size_t n_rows_) {
         want   = want_;
         n_rows = n_rows_;
         rows_seen.clear();
+        last_layer = -1;
+        last_rows  = 0;
         edit_layer.clear();
         edits.clear();
         row_seq.clear();

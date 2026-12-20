@@ -80,7 +80,8 @@ ggml_cgraph * llm_build_context::build_muse_glimmer() {
         cb(cur, "ffn_out", il);
 
         cur = lctx.cvec.apply_to(ctx0, cur, il);
-        cb(cur, "l_out", il);
+        // with graph split the post-norm and residual add are deferred to the next layer, which names its l_out
+        cb(cur, model.split_mode == LLAMA_SPLIT_MODE_GRAPH ? "ffn_reduced" : "l_out", il);
 
         // input for next layer
         inpL = cur;
@@ -114,7 +115,7 @@ ggml_cgraph * llm_build_context::build_muse_glimmer() {
             GGML_ASSERT(add);
         }
         cur = ggml_add(ctx0, cur, add);
-        cb(cur, "ffn_final", -1);
+        cb(cur, "l_out", n_active_layer - 1);
     }
 
     // lm_head

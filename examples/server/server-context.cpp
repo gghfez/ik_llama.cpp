@@ -26,6 +26,44 @@
 static bool jlens_check_mask_vocab(const llama_context* ctx, const json& j, const std::string& model_path, std::string& err);
 
 // eval callback: copy the `l_out-<l>` residual rows for the lens's fitted layers into the capture buffer for the current decode batch.
+// l_out rows as float: with -sm graph, batches over 32 rows are reduced (and so arrive here) in f16/bf16
+static bool jlens_rows_supported(const struct ggml_tensor * t) {
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) return false;
+    return t->nb[0] == ggml_type_size(t->type) && t->nb[1] == (size_t) t->ne[0] * ggml_type_size(t->type);
+}
+
+static void jlens_get_rows(const struct ggml_tensor * t, size_t row0, size_t n_rows, float * out, std::vector<uint8_t> & raw) {
+    const size_t n  = n_rows * (size_t) t->ne[0];
+    const size_t ts = ggml_type_size(t->type);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, out, row0 * t->nb[1], n * ts);
+        return;
+    }
+    raw.resize(n * ts);
+    ggml_backend_tensor_get(t, raw.data(), row0 * t->nb[1], n * ts);
+    if (t->type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw.data(), out, (int64_t) n);
+    } else {
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) raw.data(), out, (int64_t) n);
+    }
+}
+
+static void jlens_set_rows(struct ggml_tensor * t, size_t row0, size_t n_rows, const float * in, std::vector<uint8_t> & raw) {
+    const size_t n  = n_rows * (size_t) t->ne[0];
+    const size_t ts = ggml_type_size(t->type);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_set(t, in, row0 * t->nb[1], n * ts);
+        return;
+    }
+    raw.resize(n * ts);
+    if (t->type == GGML_TYPE_F16) {
+        ggml_fp32_to_fp16_row(in, (ggml_fp16_t *) raw.data(), (int64_t) n);
+    } else {
+        ggml_fp32_to_bf16_row(in, (ggml_bf16_t *) raw.data(), (int64_t) n);
+    }
+    ggml_backend_tensor_set(t, raw.data(), row0 * t->nb[1], n * ts);
+}
+
 static int server_jlens_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * c = (jlens_capture *) user_data;
     if (!c->want) return false; // not needed this decode -> don't ask for this tensor
@@ -36,19 +74,29 @@ static int server_jlens_cb_eval(struct ggml_tensor * t, bool ask, void * user_da
     const long layer = strtol(t->name + 6, &end, 10);
     if (end == t->name + 6 || *end != '\0') return true;
 
+    // with graph split a layer's residual can exist once per device (Muse Glimmer's deferred post-norm);
+    // copies of a layer come before any later layer, so a repeat of the previous layer is another copy
+    const bool dup = layer == c->last_layer;
+    c->last_layer = layer;
+
     const bool do_capture = layer >= 0 && layer < (long) c->is_layer.size()   && c->is_layer[layer];
     const bool do_edit    = layer >= 0 && layer < (long) c->edit_layer.size() && c->edit_layer[layer];
     if (!do_capture && !do_edit) return true;
 
-    if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) ||
-        t->nb[1] != (size_t) t->ne[0] * sizeof(float)) {
-        return true; // not the contiguous f32 residual we expect - leave the layer short
+    if (!jlens_rows_supported(t)) {
+        return true; // not a contiguous f32/f16/bf16 residual - leave the layer short
     }
     const size_t n_embd = t->ne[0];
     const size_t n_tok  = t->ne[1];
     c->n_embd = (int) n_embd;
 
     size_t & rows = c->rows_seen[layer];
+    if (dup) {
+        if (do_edit && c->last_rows >= n_tok) {
+            c->apply_edits(t, (int) layer, c->last_rows - n_tok, n_tok);
+        }
+        return true;
+    }
     if (rows + n_tok > c->n_rows) {
         return true; // more rows than the batch view has - drop rather than misindex
     }
@@ -62,9 +110,10 @@ static int server_jlens_cb_eval(struct ggml_tensor * t, bool ask, void * user_da
         auto & buf = c->data[layer];
         const size_t need = (rows + n_tok) * n_embd;
         if (buf.size() < need) buf.resize(need);
-        ggml_backend_tensor_get(t, buf.data() + rows * n_embd, 0, n_tok * n_embd * sizeof(float));
+        jlens_get_rows(t, 0, n_tok, buf.data() + rows * n_embd, c->raw);
     }
     rows += n_tok;
+    c->last_rows = rows;
     return true;
 }
 
@@ -90,7 +139,7 @@ void jlens_capture::apply_edits(struct ggml_tensor * t, int layer, size_t base_r
 
     const size_t n_cols = hi - lo;
     scratch.resize(n_cols * d);
-    ggml_backend_tensor_get(t, scratch.data(), lo * d * sizeof(float), n_cols * d * sizeof(float));
+    jlens_get_rows(t, lo, n_cols, scratch.data(), raw);
 
     // 2) apply, in request order, per covered row
     std::vector<float> proj;
@@ -142,7 +191,7 @@ void jlens_capture::apply_edits(struct ggml_tensor * t, int layer, size_t base_r
         }
     }
 
-    ggml_backend_tensor_set(t, scratch.data(), lo * d * sizeof(float), n_cols * d * sizeof(float));
+    jlens_set_rows(t, lo, n_cols, scratch.data(), raw);
 }
 
 // scratch buffer for the text history without media positions (the main loop is single-threaded)

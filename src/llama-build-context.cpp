@@ -1492,7 +1492,12 @@ static ggml_tensor * llm_do_split_post_norm(ggml_context * ctx, ggml_tensor * cu
         GGML_ASSERT(add);
     }
     cur = ggml_add(ctx, cur, add);
-    cb(cur, "inp_added", il_cb);
+    if (strcmp(tag, "ffn_post_norm") == 0) {
+        // the deferred post-norm completes the previous layer: this per-device copy is its residual stream
+        cb(cur, "l_out", il_cb % 1000 - 1);
+    } else {
+        cb(cur, "inp_added", il_cb);
+    }
     pnd->next_input[id] = cur;
     return cur;
 }
@@ -4193,7 +4198,18 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                 auto split_vl = vl->splits[id];
                 GGML_ASSERT((!split_wq && !split_wk && !split_wv && !split_wo && !split_kl && !split_vl) ||
                         (split_wq && split_wk && split_wv && split_wo && split_kl && split_vl));
-                if (!split_wq) continue;
+                if (!split_wq) {
+                    // a device with FFN but no attention heads (n_head_kv < n_device) still carries the
+                    // deferred post-norm residual: keep it current, or its next FFN slice reads a stale one
+                    if (pnd && input->op == GGML_OP_REDUCE && input->src[id]) {
+                        auto res = llm_do_split_post_norm(ctx0, get_input_tensor_sm_graph(ctx0, input, id), pnd, id, wq->n_device, "ffn_post_norm", il_cb, cb);
+                        if (inp_out_ids) {
+                            pnd->next_input[id] = ggml_get_rows(ctx0, res, inp_out_ids);
+                        }
+                        ggml_build_forward_expand(gf, pnd->next_input[id]);
+                    }
+                    continue;
+                }
                 auto cur = get_input_tensor_sm_graph(ctx0, input, id);
                 if (pnd) {
                     cur = llm_do_split_post_norm(ctx0, cur, pnd, id, wq->n_device, "ffn_post_norm", il_cb, cb);
