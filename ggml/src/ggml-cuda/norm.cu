@@ -1188,10 +1188,12 @@ static __global__ void fused_rms_add_rms_f32(int ncols, float * dst1, float * ds
 
     float scale2 = rsqrtf(tmp/ncols + eps2);
 
+    // write dst1 before dst2: when the second norm runs in place on the add result, dst2 == dst1,
+    // and the normed value must be the one that survives (the add result has no other consumer then)
     for (int col = tid; col < ncols; col += block_size) {
         float y   = scale1 * c1[col] * (float)x[col] + a[col];
-        dst2[col] = scale2 * c2[col] * y;
         dst1[col] = y;
+        dst2[col] = scale2 * c2[col] * y;
     }
 }
 
