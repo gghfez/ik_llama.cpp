@@ -196,6 +196,7 @@ struct clip_hparams {
     int32_t image_max_pixels = -1;
     int32_t n_merge = 0; // number of patch merges **per-side**
     int32_t temporal_patch_size = 1;
+    int32_t muse_glimmer_sparse_factor = 4;
 
     float image_mean[3];
     float image_std[3];
@@ -610,6 +611,24 @@ struct clip_ctx {
 // clip_graph
 //
 
+struct muse_glimmer_win_group {
+    int n_win;
+    int win_len;
+};
+
+static std::vector<muse_glimmer_win_group> muse_glimmer_window_groups(int grid_w, int grid_h, int win) {
+    const int full_h = grid_h / win;
+    const int rem_h  = grid_h % win;
+    const int full_w = grid_w / win;
+    const int rem_w  = grid_w % win;
+    std::vector<muse_glimmer_win_group> groups;
+    if (full_h > 0 && full_w > 0) groups.push_back({ full_h * full_w, win * win });
+    if (full_h > 0 && rem_w  > 0) groups.push_back({ full_h,          win * rem_w });
+    if (rem_h  > 0 && full_w > 0) groups.push_back({ full_w,          rem_h * win });
+    if (rem_h  > 0 && rem_w  > 0) groups.push_back({ 1,               rem_h * rem_w });
+    return groups;
+}
+
 struct clip_graph {
     clip_ctx * ctx;
     const clip_model & model;
@@ -781,6 +800,237 @@ struct clip_graph {
         cb(cur, "projected", -1);
 
         ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
+    ggml_cgraph * build_muse_glimmer() {
+        GGML_ASSERT(model.position_embeddings);
+        GGML_ASSERT(model.mm_0_w && model.mm_1_w && model.mm_2_w);
+
+        const int ds = hparams.n_merge;
+        const int sf = hparams.muse_glimmer_sparse_factor;
+        GGML_ASSERT(ds > 0 && sf > 0);
+        GGML_ASSERT(n_patches_x % ds == 0 && n_patches_y % ds == 0);
+
+        const int n_tok = n_patches;
+        const int n_out = (n_patches_x / ds) * (n_patches_y / ds);
+        const float rope_base = hparams.rope_theta;
+
+        auto inp_i32 = [&](const char * name, int64_t n) {
+            ggml_tensor * t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n);
+            ggml_set_name(t, name);
+            ggml_set_input(t);
+            return t;
+        };
+
+        const int n_per_side = (int) std::sqrt((double) model.position_embeddings->ne[1]);
+        const bool use_window_attn = n_patches_x > n_per_side || n_patches_y > n_per_side;
+        const auto win_groups = muse_glimmer_window_groups(n_patches_x, n_patches_y, n_per_side);
+
+        ggml_tensor * pos_w    = inp_i32("muse_glimmer_pos_w",    n_tok);
+        ggml_tensor * pos_h    = inp_i32("muse_glimmer_pos_h",    n_tok);
+        ggml_tensor * sp_perm  = use_window_attn ? inp_i32("muse_glimmer_sp_perm",  n_tok) : nullptr;
+        ggml_tensor * inv_perm = use_window_attn ? inp_i32("muse_glimmer_inv_perm", n_tok) : nullptr;
+        ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_tok);
+
+        const bool swap_pos_wh = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
+        const int pos_w_out = swap_pos_wh ? n_patches_y : n_patches_x;
+        const int pos_h_out = swap_pos_wh ? n_patches_x : n_patches_y;
+        ggml_tensor * pos_embd = ggml_reshape_3d(ctx0, model.position_embeddings, n_embd, n_per_side, n_per_side);
+        pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);
+        pos_embd = ggml_interpolate(ctx0, pos_embd, pos_w_out, pos_h_out, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
+        pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
+        pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
+        if (pos_w_out > n_per_side || pos_h_out > n_per_side) {
+            // ggml_interpolate clamps out-of-bounds taps; Meta's grid_sample zero-pads them.
+            // Scaling each boundary token by its in-bounds bilinear weight restores exact zero padding.
+            ggml_tensor * pos_scale = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tok);
+            ggml_set_name(pos_scale, "muse_glimmer_pos_scale");
+            ggml_set_input(pos_scale);
+            pos_embd = ggml_mul(ctx0, pos_embd, pos_scale);
+        }
+
+        ggml_tensor * x = nullptr;
+        if (model.patch_embeddings_1 != nullptr) {
+            ggml_tensor * inp_raw = build_inp_raw();
+            ggml_tensor * x0 = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+            ggml_tensor * x1 = ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+            x = ggml_add(ctx0, x0, x1);
+            x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+            x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+            if (model.patch_bias) {
+                x = ggml_add(ctx0, x, model.patch_bias);
+            }
+        } else {
+            x = build_inp();
+        }
+        x = ggml_add(ctx0, x, pos_embd);
+        cb(x, "after_posemb", -1);
+
+        if (use_window_attn) {
+            x = ggml_get_rows(ctx0, x, sp_perm);
+            cb(x, "after_sp_perm", -1);
+        }
+
+        ggml_tensor * inpL = x;
+        if (model.pre_ln_w) {
+            inpL = build_norm(inpL, model.pre_ln_w, model.pre_ln_b, NORM_TYPE_NORMAL, eps, -1);
+            cb(inpL, "pre_ln", -1);
+        }
+
+        ggml_tensor * global_pad_mask = nullptr;
+        std::vector<ggml_tensor *> win_pad_masks(win_groups.size(), nullptr);
+
+        for (int il = 0; il < n_layer; ++il) {
+            const auto & layer = model.layers[il];
+            ggml_tensor * cur = build_norm(inpL, layer.ln_1_w, layer.ln_1_b, NORM_TYPE_NORMAL, eps, il);
+            cb(cur, "layer_inp_normed", il);
+
+            // self-attention
+            {
+                ggml_tensor * Qcur = nullptr;
+                ggml_tensor * Kcur = nullptr;
+                ggml_tensor * Vcur = nullptr;
+                if (layer.qkv_w != nullptr) {
+                    cur = ggml_mul_mat(ctx0, layer.qkv_w, cur);
+                    if (layer.qkv_b != nullptr) {
+                        cur = ggml_add(ctx0, cur, layer.qkv_b);
+                    }
+                    Qcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_tok,
+                        ggml_row_size(cur->type, d_head), cur->nb[1], 0);
+                    Kcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_tok,
+                        ggml_row_size(cur->type, d_head), cur->nb[1], ggml_row_size(cur->type, n_embd));
+                    Vcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_tok,
+                        ggml_row_size(cur->type, d_head), cur->nb[1], ggml_row_size(cur->type, 2 * n_embd));
+                    if (layer.q_norm) {
+                        Qcur = build_norm(ggml_cont(ctx0, Qcur), layer.q_norm, NULL, NORM_TYPE_NORMAL, eps, il);
+                    }
+                    if (layer.k_norm) {
+                        Kcur = build_norm(ggml_cont(ctx0, Kcur), layer.k_norm, NULL, NORM_TYPE_NORMAL, eps, il);
+                    }
+                } else {
+                    Qcur = ggml_mul_mat(ctx0, layer.q_w, cur);
+                    if (layer.q_b) Qcur = ggml_add(ctx0, Qcur, layer.q_b);
+                    Kcur = ggml_mul_mat(ctx0, layer.k_w, cur);
+                    if (layer.k_b) Kcur = ggml_add(ctx0, Kcur, layer.k_b);
+                    Vcur = ggml_mul_mat(ctx0, layer.v_w, cur);
+                    if (layer.v_b) Vcur = ggml_add(ctx0, Vcur, layer.v_b);
+                    Qcur = ggml_reshape_3d(ctx0, Qcur, d_head, n_head, n_tok);
+                    Kcur = ggml_reshape_3d(ctx0, Kcur, d_head, n_head, n_tok);
+                    Vcur = ggml_reshape_3d(ctx0, Vcur, d_head, n_head, n_tok);
+                }
+
+                Qcur = build_rope_2d(ctx0, Qcur, pos_w, pos_h, rope_base, false);
+                Kcur = build_rope_2d(ctx0, Kcur, pos_w, pos_h, rope_base, false);
+                cb(Qcur, "Qcur_pos", il);
+                cb(Kcur, "Kcur_pos", il);
+
+                const bool is_global = !use_window_attn || (il == n_layer - 1) || ((il + 1) % sf == 0);
+                if (is_global) {
+                    cur = build_attn(layer.o_w, layer.o_b,
+                        Qcur, Kcur, Vcur, nullptr, kq_scale, il, &global_pad_mask);
+                } else {
+                    cur = nullptr;
+                    int tok_off = 0;
+                    for (size_t gi = 0; gi < win_groups.size(); ++gi) {
+                        const int n_win   = win_groups[gi].n_win;
+                        const int win_len = win_groups[gi].win_len;
+                        // Fold equal-size windows into ne[2] (keeping ne[3] == 1 for all CPU/CUDA FA kernels).
+                        // Without FA, cap each chunk's kq scores at 64M elems (256 MiB F32).
+                        const int64_t per_win_elems = (int64_t) win_len * (int64_t) win_len * n_head;
+                        const int chunk_max = (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED)
+                            ? n_win
+                            : std::max(1, std::min(n_win, (int) ((64LL * 1024 * 1024) / std::max<int64_t>(1, per_win_elems))));
+
+                        for (int w0 = 0; w0 < n_win; w0 += chunk_max) {
+                            const int c_win = std::min(chunk_max, n_win - w0);
+                            ggml_tensor * out_w = nullptr;
+                            if (c_win == 1) {
+                                ggml_tensor * qw = ggml_view_3d(ctx0, Qcur, d_head, n_head, win_len,
+                                    Qcur->nb[1], Qcur->nb[2], (size_t) tok_off * Qcur->nb[2]);
+                                ggml_tensor * kw = ggml_view_3d(ctx0, Kcur, d_head, n_head, win_len,
+                                    Kcur->nb[1], Kcur->nb[2], (size_t) tok_off * Kcur->nb[2]);
+                                ggml_tensor * vw = ggml_view_3d(ctx0, Vcur, d_head, n_head, win_len,
+                                    Vcur->nb[1], Vcur->nb[2], (size_t) tok_off * Vcur->nb[2]);
+                                out_w = build_attn(nullptr, nullptr, qw, kw, vw, nullptr, kq_scale, il, &win_pad_masks[gi]);
+                            } else {
+                                auto fold_win = [&](ggml_tensor * t) {
+                                    ggml_tensor * v4 = ggml_view_4d(ctx0, t, d_head, n_head, win_len, c_win,
+                                        t->nb[1], t->nb[2], t->nb[2] * win_len, (size_t) tok_off * t->nb[2]);
+                                    return ggml_cont_3d(ctx0, ggml_permute(ctx0, v4, 0, 1, 3, 2), d_head, n_head * c_win, win_len);
+                                };
+                                ggml_tensor * qw = fold_win(Qcur);
+                                ggml_tensor * kw = fold_win(Kcur);
+                                ggml_tensor * vw = fold_win(Vcur);
+                                out_w = build_attn(nullptr, nullptr, qw, kw, vw, nullptr, kq_scale, il, &win_pad_masks[gi]);
+                                out_w = ggml_reshape_3d(ctx0, out_w, n_embd, c_win, win_len);
+                                out_w = ggml_permute(ctx0, out_w, 0, 2, 1, 3);
+                                out_w = ggml_cont_2d(ctx0, out_w, n_embd, win_len * c_win);
+                            }
+                            cur = cur ? ggml_concat(ctx0, cur, out_w, 1) : out_w;
+                            tok_off += c_win * win_len;
+                        }
+                    }
+                    if (layer.o_w) {
+                        cur = ggml_mul_mat(ctx0, layer.o_w, cur);
+                    }
+                    if (layer.o_b) {
+                        cur = ggml_add(ctx0, cur, layer.o_b);
+                    }
+                }
+                cb(cur, "attn_out", il);
+            }
+
+            if (layer.ls_1_w) {
+                cur = ggml_mul(ctx0, cur, layer.ls_1_w);
+            }
+            cur = ggml_add(ctx0, cur, inpL);
+            inpL = cur;
+            cb(cur, "ffn_inp", il);
+
+            cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, eps, il);
+            cb(cur, "ffn_inp_normed", il);
+
+            cur = build_ffn(cur,
+                layer.ff_up_w, layer.ff_up_b,
+                layer.ff_gate_w, layer.ff_gate_b,
+                layer.ff_down_w, layer.ff_down_b,
+                FFN_GELU_ERF, il);
+            cb(cur, "ffn_out", il);
+
+            if (layer.ls_2_w) {
+                cur = ggml_mul(ctx0, cur, layer.ls_2_w);
+            }
+            cur = ggml_add(ctx0, inpL, cur);
+            cb(cur, "layer_out", il);
+            inpL = cur;
+        }
+
+        if (model.post_ln_w) {
+            inpL = build_norm(inpL, model.post_ln_w, model.post_ln_b, NORM_TYPE_NORMAL, eps, -1);
+        }
+        x = inpL;
+
+        if (use_window_attn) {
+            x = ggml_get_rows(ctx0, x, inv_perm);
+            cb(x, "after_inv_perm", -1);
+        }
+
+        x = ggml_get_rows(ctx0, x, ds_perm);
+        x = ggml_reshape_3d(ctx0, x, n_embd, ds * ds, n_out);
+        x = ggml_permute(ctx0, x, 1, 0, 2, 3);
+        x = ggml_cont(ctx0, x);
+        x = ggml_reshape_2d(ctx0, x, n_embd * ds * ds, n_out);
+        cb(x, "encoder_out", -1);
+
+        x = ggml_mul_mat(ctx0, model.mm_0_w, x);
+        x = ggml_gelu_erf(ctx0, x);
+        x = ggml_mul_mat(ctx0, model.mm_1_w, x);
+        x = ggml_gelu_erf(ctx0, x);
+        x = ggml_mul_mat(ctx0, model.mm_2_w, x);
+        cb(x, "projected", -1);
+
+        ggml_build_forward_expand(gf, x);
         return gf;
     }
 
@@ -1407,94 +1657,6 @@ struct clip_graph {
     }
 
     // MiMoVL vision tower (MiMo-V2.5 / V2.6). Qwen2.5-VL-like
-    // 50-layer ViT, 2D RoPE, block-diagonal window attention except every 4th and the last
-    // layer, 2x2 pixel shuffle, then a 3-linear GELU MLP into the LLM width
-    ggml_cgraph * build_muse_glimmer() {
-        const int ds    = hparams.n_merge;
-        const int sf    = 4;
-        const int n_tok = n_patches;
-        const int n_out = (n_patches_x / ds) * (n_patches_y / ds);
-
-        auto inp_i32 = [&](const char * name, int64_t n) {
-            ggml_tensor * t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n);
-            ggml_set_name(t, name);
-            ggml_set_input(t);
-            return t;
-        };
-        ggml_tensor * pos_w    = inp_i32("muse_glimmer_pos_w",    n_tok);
-        ggml_tensor * pos_h    = inp_i32("muse_glimmer_pos_h",    n_tok);
-        ggml_tensor * sp_perm  = inp_i32("muse_glimmer_sp_perm",  n_tok);
-        ggml_tensor * inv_perm = inp_i32("muse_glimmer_inv_perm", n_tok);
-        ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_tok);
-
-        ggml_tensor * sp_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tok, n_tok);
-        ggml_set_name(sp_mask, "muse_glimmer_mask");
-        ggml_set_input(sp_mask);
-        if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
-            const int n_pad = GGML_PAD(sp_mask->ne[1], GGML_KQ_MASK_PAD) - sp_mask->ne[1];
-            if (n_pad > 0) {
-                sp_mask = ggml_pad(ctx0, sp_mask, 0, n_pad, 0, 0);
-            }
-            sp_mask = ggml_cast(ctx0, sp_mask, GGML_TYPE_F16);
-        }
-
-        // learned pos-emb grid, bilinearly resized. Glimmer-1 resizes with height and width swapped
-        // (as its reference does); 1.5 ("ij" pos encoding) resizes in row-major order without the swap
-        const bool swap_pos_wh = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
-        const int n_per_side = (int) std::sqrt((double) model.position_embeddings->ne[1]);
-        ggml_tensor * pos_embd = ggml_reshape_3d(ctx0, model.position_embeddings, n_embd, n_per_side, n_per_side);
-        pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);
-        pos_embd = ggml_interpolate(ctx0, pos_embd,
-                swap_pos_wh ? n_patches_y : n_patches_x,
-                swap_pos_wh ? n_patches_x : n_patches_y, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
-        pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
-        pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
-
-        // 1.5 mmprojs split the pt=2 temporal Conv3d kernel into two conv2d slabs; a still image
-        // fills both frames, so the patch embedding is the sum of the two convolutions
-        ggml_tensor * x = nullptr;
-        if (model.patch_embeddings_1) {
-            ggml_tensor * inp_raw = build_inp_raw();
-            x = ggml_add(ctx0,
-                    ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
-                    ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
-            x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
-            x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
-        } else {
-            x = build_inp();
-        }
-        x = ggml_add(ctx0, x, pos_embd);
-        x = ggml_get_rows(ctx0, x, sp_perm);
-        cb(x, "after_sp_perm", -1);
-
-        std::vector<ggml_tensor *> masks(n_layer);
-        for (int il = 0; il < n_layer; ++il) {
-            const bool is_global = il == n_layer - 1 || (il + 1) % sf == 0;
-            masks[il] = is_global ? nullptr : sp_mask;
-        }
-        auto add_pos = [&](ggml_tensor * cur, const clip_layer &) {
-            return build_rope_2d(ctx0, cur, pos_w, pos_h, hparams.rope_theta, false);
-        };
-        x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, &masks);
-
-        x = ggml_get_rows(ctx0, x, inv_perm);
-
-        // pixel shuffle: out[c*ds*ds + s, o] = x[ds_perm][o*ds*ds + s, c]
-        x = ggml_get_rows(ctx0, x, ds_perm);
-        x = ggml_reshape_3d(ctx0, x, n_embd, ds * ds, n_out);
-        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 1, 0, 2, 3));
-        x = ggml_reshape_2d(ctx0, x, n_embd * ds * ds, n_out);
-        cb(x, "encoder_out", -1);
-
-        x = ggml_gelu_erf(ctx0, ggml_mul_mat(ctx0, model.mm_0_w, x));
-        x = ggml_gelu_erf(ctx0, ggml_mul_mat(ctx0, model.mm_1_w, x));
-        x = ggml_mul_mat(ctx0, model.mm_2_w, x);
-        cb(x, "projected", -1);
-
-        ggml_build_forward_expand(gf, x);
-        return gf;
-    }
-
     ggml_cgraph * build_mimovl() {
         GGML_ASSERT(model.patch_embeddings_0 != nullptr);
         GGML_ASSERT(model.patch_embeddings_1 != nullptr);
@@ -1643,7 +1805,7 @@ struct clip_graph {
             if (!is_full) {
                 GGML_ASSERT(layer.attn_sinks != nullptr);
             }
-            ggml_tensor * attn_out = build_attn(nullptr, nullptr, Qcur, pad_kv(Kcur), pad_kv(Vcur), mask, attn_scale, il, sinks);
+            ggml_tensor * attn_out = build_attn(nullptr, nullptr, Qcur, pad_kv(Kcur), pad_kv(Vcur), mask, attn_scale, il, nullptr, sinks);
             attn_out = mm(layer.o_w, attn_out);
             if (layer.o_b) {
                 attn_out = ggml_add(ctx0, attn_out, layer.o_b);
@@ -2037,7 +2199,7 @@ struct clip_graph {
                 cb(Kcur, "Kcur_rope", il);
 
                 cur = build_attn(layer.o_w, layer.o_b,
-                    Qcur, Kcur, Vcur, nullptr, kq_scale, il, nullptr, &the_mask);
+                    Qcur, Kcur, Vcur, nullptr, kq_scale, il, &the_mask);
                 cb(cur, "attn_out", il);
             }
 
@@ -3460,8 +3622,7 @@ private:
                 norm_type norm_t,
                 ffn_op_type ffn_t,
                 ggml_tensor * learned_pos_embd,
-                std::function<ggml_tensor *(ggml_tensor *, const clip_layer &)> add_pos,
-                const std::vector<ggml_tensor *> * attn_masks = nullptr
+                std::function<ggml_tensor *(ggml_tensor *, const clip_layer &)> add_pos
             ) {
         if (learned_pos_embd) {
             inp = ggml_add(ctx0, inp, learned_pos_embd);
@@ -3584,7 +3745,7 @@ private:
                 }
 
                 cur = build_attn(layer.o_w, layer.o_b,
-                    Qcur, Kcur, Vcur, attn_masks ? (*attn_masks)[il] : nullptr, kq_scale, il);
+                    Qcur, Kcur, Vcur, nullptr, kq_scale, il);
                 cb(cur, "attn_out", il);
             }
 
@@ -3827,11 +3988,11 @@ private:
             ggml_tensor * kq_mask,
             float kq_scale,
             int il,
-            ggml_tensor * sinks = nullptr,
-            ggml_tensor ** the_mask = nullptr) const {
+            ggml_tensor ** the_mask = nullptr,
+            ggml_tensor * sinks = nullptr) const {
         constexpr int k_fa_padding = 256;
         static const std::vector<std::pair<int,int>> k_supported_heads_cpu = {
-            {64, 64}, {96, 96}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
+            {64, 64}, {80, 80}, {96, 96}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
             {192,128}, {576,512}, {320,256}};
         static const std::vector<std::pair<int,int>> k_supported_heads_gpu = {
             {64, 64}, {80, 80}, {96, 96}, {112, 112}, {128, 128}, {192, 192}, {256, 256}, {512, 512},
@@ -4249,6 +4410,11 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 res = graph.build_inkling2v();
             } break;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                res = graph.build_muse_glimmer();
+            } break;
         case PROJECTOR_TYPE_QWEN3VL:
             {
                 res = graph.build_qwen3vl();
@@ -4260,11 +4426,6 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
         case PROJECTOR_TYPE_MIMOVL:
             {
                 res = graph.build_mimovl();
-            } break;
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
-        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
-            {
-                res = graph.build_muse_glimmer();
             } break;
         case PROJECTOR_TYPE_MIMO_AUDIO:
             {
@@ -4770,6 +4931,18 @@ struct clip_model_loader {
                         hparams.set_limit_image_tokens(1, 4096);
                         hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup
                     } break;
+                case PROJECTOR_TYPE_MUSE_GLIMMER:
+                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+                    {
+                        hparams.n_merge = 2;
+                        hparams.rope_theta = 10000.0f;
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
+                        hparams.muse_glimmer_sparse_factor = 4;
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        hparams.set_limit_image_tokens(1, 4096);
+                        hparams.set_warmup_n_tokens(32*32);
+                    } break;
                 case PROJECTOR_TYPE_GLM4V:
                     {
                         hparams.rope_theta = 10000.0f;
@@ -4779,14 +4952,6 @@ struct clip_model_loader {
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         hparams.set_limit_image_tokens(8, 4096);
                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
-                    } break;
-                case PROJECTOR_TYPE_MUSE_GLIMMER:
-                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
-                    {
-                        hparams.n_merge = 2;
-                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        hparams.rope_theta = 10000.0f;
-                        hparams.set_limit_image_tokens(1, 1024);
                     } break;
                 case PROJECTOR_TYPE_MIMOVL:
                     {
@@ -5135,7 +5300,15 @@ struct clip_model_loader {
             }
         }
 
+        bool qk_rows_permuted = false;
         switch (model.proj_type) {
+            case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+                {
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
+                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, "weight"));
+                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
+                } break;
             case PROJECTOR_TYPE_INKLING2V:
                 {
                     // from the generic path
@@ -5245,13 +5418,6 @@ struct clip_model_loader {
                     model.mm_boi = get_tensor(string_format(TN_TOK_GLM_BOI, "weight"));
                     model.mm_eoi = get_tensor(string_format(TN_TOK_GLM_EOI, "weight"));
                 } break;
-            case PROJECTOR_TYPE_MUSE_GLIMMER:
-            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
-                {
-                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
-                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, "weight"));
-                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
-                } break;
             case PROJECTOR_TYPE_MIMOVL:
                 {
                     model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -5285,14 +5451,27 @@ struct clip_model_loader {
                 } break;
             case PROJECTOR_TYPE_MINIMAX_M3_VL:
                 {
-                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
-                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
+                    if (tensor_offset.count("mm.merge.fc1.weight")) {
+                        throw std::runtime_error(string_format("%s: unsupported MiniMax-M3 mmproj layout (mm.merge.fc*), re-convert it\n", __func__));
+                    }
+                    // the llama.cpp converter writes mm.1 and mm.merger.fc*, and reorders the ViT q/k rows
+                    qk_rows_permuted = tensor_offset.count(string_format(TN_MM_MERGER_FC1, "weight")) > 0;
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, qk_rows_permuted ? 1 : 0, "weight"));
+                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, qk_rows_permuted ? 1 : 0, "bias"));
                     model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
-                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 4, "weight"));
-                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 4, "bias"));
-                    model.mm_3_w = get_tensor(string_format(TN_LLAVA_PROJ, 6, "weight"));
-                    model.mm_3_b = get_tensor(string_format(TN_LLAVA_PROJ, 6, "bias"));
+                    if (qk_rows_permuted) {
+                        LOG_INF("%s: llama.cpp mmproj layout, restoring the ViT q/k row order\n", __func__);
+                        model.mm_2_w = get_tensor(string_format(TN_MM_MERGER_FC1, "weight"));
+                        model.mm_2_b = get_tensor(string_format(TN_MM_MERGER_FC1, "bias"));
+                        model.mm_3_w = get_tensor(string_format(TN_MM_MERGER_FC2, "weight"));
+                        model.mm_3_b = get_tensor(string_format(TN_MM_MERGER_FC2, "bias"));
+                    } else {
+                        model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 4, "weight"));
+                        model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 4, "bias"));
+                        model.mm_3_w = get_tensor(string_format(TN_LLAVA_PROJ, 6, "weight"));
+                        model.mm_3_b = get_tensor(string_format(TN_LLAVA_PROJ, 6, "bias"));
+                    }
                 } break;
             case PROJECTOR_TYPE_GEMMA3:
                 {
@@ -5540,13 +5719,27 @@ struct clip_model_loader {
                     throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                 }
                 size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buft_is_host(buft)) {
+                const bool permute_rows = qk_rows_permuted && (strstr(t->name, ".attn_q.") || strstr(t->name, ".attn_k."));
+                if (ggml_backend_buft_is_host(buft) && !permute_rows) {
                     // for the CPU and Metal backend, we can read directly into the tensor
                     fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                 } else {
                     // read into a temporary buffer first, then copy to device memory
                     read_buf.resize(num_bytes);
                     fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                    if (permute_rows) {
+                        // each head is stored as [Ta Tb | Ha Hb | Wa Wb | pad] (n rows per block),
+                        // build_minimax_m3_vl() rotates the HF order [Ta Ha Wa | Tb Hb Wb | pad]
+                        const int d_head = hparams.n_embd / hparams.n_head;
+                        const int n = (2 * (d_head / 2) / 3) / 2;
+                        const size_t row_size = num_bytes / hparams.n_embd;
+                        const std::vector<uint8_t> src = read_buf;
+                        for (int r = 0; r < hparams.n_embd; ++r) {
+                            const int j = r % d_head;
+                            const int k = j < 6*n ? (j / n % 2) * 3*n + j / (2*n) * n + j % n : j;
+                            memcpy(read_buf.data() + (r - j + k) * row_size, src.data() + r * row_size, row_size);
+                        }
+                    }
                     ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
                 }
             }
@@ -5655,7 +5848,7 @@ struct clip_model_loader {
     }
 
     static support_info_graph alloc_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
-        ctx_clip.buf_compute_meta.resize(ctx_clip.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead());
+        ctx_clip.buf_compute_meta.resize(ctx_clip.max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(ctx_clip.max_nodes, false));
 
         ggml_cgraph * gf = clip_image_build_graph(&ctx_clip, batch);
         ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
@@ -6173,109 +6366,6 @@ struct img_tool {
 
 private:
     // Bilinear resize function
-    // Pillow-compatible Lanczos (a = 3): separable passes with 22-bit fixed-point weights, as PIL's Resample.c
-    static void resize_lanczos(const clip_image_u8 & src, clip_image_u8 & dst, int target_width, int target_height) {
-        constexpr int PRECISION_BITS = 32 - 8 - 2;
-        auto sinc = [](double v) {
-            if (v == 0.0) {
-                return 1.0;
-            }
-            v *= 3.141592653589793238462643383279502884;
-            return std::sin(v) / v;
-        };
-        auto filter = [&](double x) { return -3.0 <= x && x < 3.0 ? sinc(x) * sinc(x / 3.0) : 0.0; };
-        auto clip8  = [](int v) { return (uint8_t) std::min(255, std::max(0, v)); };
-
-        auto weights = [&](int in_size, int out_size, std::vector<int> & bounds, std::vector<int32_t> & kk) {
-            const double scale       = (double) in_size / out_size;
-            const double filterscale = std::max(1.0, scale);
-            const double support     = 3.0 * filterscale;
-            const int    ksize       = (int) std::ceil(support) * 2 + 1;
-            std::vector<double> w((size_t) out_size * ksize, 0.0);
-            bounds.resize((size_t) out_size * 2);
-            for (int xx = 0; xx < out_size; xx++) {
-                const double center = (xx + 0.5) * scale;
-                int xmin = std::max(0, (int) (center - support + 0.5));
-                int xmax = std::min(in_size, (int) (center + support + 0.5)) - xmin;
-                double ww = 0.0;
-                for (int x = 0; x < xmax; x++) {
-                    const double v = filter((x + xmin - center + 0.5) / filterscale);
-                    w[(size_t) xx * ksize + x] = v;
-                    ww += v;
-                }
-                if (ww != 0.0) {
-                    for (int x = 0; x < xmax; x++) {
-                        w[(size_t) xx * ksize + x] /= ww;
-                    }
-                }
-                bounds[xx * 2 + 0] = xmin;
-                bounds[xx * 2 + 1] = xmax;
-            }
-            kk.resize(w.size());
-            for (size_t i = 0; i < w.size(); i++) {
-                kk[i] = (int32_t) (w[i] * (1 << PRECISION_BITS) + (w[i] < 0 ? -0.5 : 0.5));
-            }
-            return ksize;
-        };
-
-        std::vector<uint8_t> tmp;
-        const uint8_t * cur = src.buf.data();
-        int cur_w = src.nx;
-        const int cur_h = src.ny;
-        if (target_width != src.nx) {
-            std::vector<int> bounds;
-            std::vector<int32_t> kk;
-            const int ksize = weights(src.nx, target_width, bounds, kk);
-            tmp.resize((size_t) target_width * cur_h * 3);
-            for (int y = 0; y < cur_h; y++) {
-                for (int xx = 0; xx < target_width; xx++) {
-                    const int32_t * k = &kk[(size_t) xx * ksize];
-                    const uint8_t * p = cur + ((size_t) y * cur_w + bounds[xx * 2]) * 3;
-                    int32_t s0 = 1 << (PRECISION_BITS - 1), s1 = s0, s2 = s0;
-                    for (int x = 0; x < bounds[xx * 2 + 1]; x++, p += 3) {
-                        s0 += p[0] * k[x];
-                        s1 += p[1] * k[x];
-                        s2 += p[2] * k[x];
-                    }
-                    uint8_t * o = &tmp[((size_t) y * target_width + xx) * 3];
-                    o[0] = clip8(s0 >> PRECISION_BITS);
-                    o[1] = clip8(s1 >> PRECISION_BITS);
-                    o[2] = clip8(s2 >> PRECISION_BITS);
-                }
-            }
-            cur   = tmp.data();
-            cur_w = target_width;
-        }
-
-        dst.nx = target_width;
-        dst.ny = target_height;
-        dst.buf.resize((size_t) target_width * target_height * 3);
-        if (target_height == cur_h) {
-            std::copy_n(cur, dst.buf.size(), dst.buf.begin());
-            return;
-        }
-        std::vector<int> bounds;
-        std::vector<int32_t> kk;
-        const int ksize = weights(cur_h, target_height, bounds, kk);
-        for (int yy = 0; yy < target_height; yy++) {
-            const int32_t * k = &kk[(size_t) yy * ksize];
-            const int ymin = bounds[yy * 2], ycnt = bounds[yy * 2 + 1];
-            for (int x = 0; x < cur_w; x++) {
-                int32_t s0 = 1 << (PRECISION_BITS - 1), s1 = s0, s2 = s0;
-                for (int y = 0; y < ycnt; y++) {
-                    const uint8_t * p = cur + ((size_t) (ymin + y) * cur_w + x) * 3;
-                    s0 += p[0] * k[y];
-                    s1 += p[1] * k[y];
-                    s2 += p[2] * k[y];
-                }
-                uint8_t * o = &dst.buf[((size_t) yy * cur_w + x) * 3];
-                o[0] = clip8(s0 >> PRECISION_BITS);
-                o[1] = clip8(s1 >> PRECISION_BITS);
-                o[2] = clip8(s2 >> PRECISION_BITS);
-            }
-        }
-    }
-
     static void resize_bilinear(const clip_image_u8 & src, clip_image_u8 & dst, int target_width, int target_height) {
         dst.nx = target_width;
         dst.ny = target_height;
@@ -6297,6 +6387,166 @@ private:
             img.buf.data(), img.nx, img.ny, img.nx * 3,
             dst.buf.data(), target_width, target_height, target_width * 3,
             STBIR_RGB, STBIR_TYPE_UINT8, STBIR_EDGE_CLAMP, STBIR_FILTER_CATMULLROM);
+        return true;
+    }
+
+    static bool resize_lanczos(const clip_image_u8 & img, clip_image_u8 & dst, int target_width, int target_height) {
+        dst.nx = target_width;
+        dst.ny = target_height;
+        dst.buf.resize(3 * (size_t) target_width * (size_t) target_height);
+
+        const int src_w = img.nx;
+        const int src_h = img.ny;
+
+        const bool need_horizontal = (target_width != src_w);
+        const bool need_vertical   = (target_height != src_h);
+        if (!need_horizontal && !need_vertical) {
+            dst.buf = img.buf;
+            return true;
+        }
+
+        // Match Pillow's 8-bit fixed-point LANCZOS resampling (src/libImaging/Resample.c)
+        constexpr int precision_bits = 22;
+        constexpr int64_t half_lsb   = int64_t{1} << (precision_bits - 1);
+
+        auto lanczos3 = [](double x) -> double {
+            if (x < 0.0) {
+                x = -x;
+            }
+            if (x >= 3.0) {
+                return 0.0;
+            }
+            if (x == 0.0) {
+                return 1.0;
+            }
+            const double pi_x = x * 3.141592653589793238462643383279502884;
+            return (std::sin(pi_x) / pi_x) * (std::sin(pi_x / 3.0) / (pi_x / 3.0));
+        };
+
+        auto clip_u8 = [](int64_t acc) -> uint8_t {
+            const int64_t v = acc >> precision_bits;
+            if (v <= 0) return 0;
+            if (v >= 255) return 255;
+            return (uint8_t) v;
+        };
+
+        auto build_coeffs = [&](int in_size, int out_size,
+                                std::vector<int> & bounds,
+                                std::vector<int32_t> & weights,
+                                int & ksize) {
+            const double scale = (double) in_size / (double) out_size;
+            const double filterscale = std::max(scale, 1.0);
+            const double support = 3.0 * filterscale;
+            ksize = (int) std::ceil(support) * 2 + 1;
+            bounds.resize((size_t) out_size * 2);
+            weights.assign((size_t) out_size * (size_t) ksize, 0);
+            std::vector<double> tmp_k((size_t) ksize, 0.0);
+
+            for (int i = 0; i < out_size; ++i) {
+                const double center = ((double) i + 0.5) * scale;
+                int xmin = std::max(0, (int) (center - support + 0.5));
+                int xmax = std::min(in_size, (int) (center + support + 0.5));
+                const int count = xmax - xmin;
+                bounds[i * 2 + 0] = xmin;
+                bounds[i * 2 + 1] = count;
+
+                double sum = 0.0;
+                for (int j = 0; j < count; ++j) {
+                    const double w = lanczos3(((double) (xmin + j) - center + 0.5) / filterscale);
+                    tmp_k[j] = w;
+                    sum += w;
+                }
+                if (sum != 0.0) {
+                    for (int j = 0; j < count; ++j) {
+                        tmp_k[j] /= sum;
+                    }
+                }
+                int32_t * k = weights.data() + (size_t) i * (size_t) ksize;
+                for (int j = 0; j < count; ++j) {
+                    const double v = tmp_k[j] * (1 << precision_bits);
+                    k[j] = (int32_t) (v < 0.0 ? v - 0.5 : v + 0.5);
+                }
+            }
+        };
+
+        auto pass_horiz = [&](const uint8_t * src_buf, int in_w, int rows,
+                              const std::vector<int> & bounds_x, const std::vector<int32_t> & weights_x, int ksize_x,
+                              int out_w, uint8_t * out_buf) {
+            for (int y = 0; y < rows; ++y) {
+                const uint8_t * srow = src_buf + (size_t) y * (size_t) in_w * 3;
+                uint8_t * drow = out_buf + (size_t) y * (size_t) out_w * 3;
+                for (int x = 0; x < out_w; ++x) {
+                    const int xmin = bounds_x[x * 2 + 0];
+                    const int count = bounds_x[x * 2 + 1];
+                    const int32_t * k = weights_x.data() + (size_t) x * (size_t) ksize_x;
+                    int64_t r = half_lsb, g = half_lsb, b = half_lsb;
+                    for (int j = 0; j < count; ++j) {
+                        const uint8_t * px = srow + (size_t) (xmin + j) * 3;
+                        const int64_t w = k[j];
+                        r += (int64_t) px[0] * w;
+                        g += (int64_t) px[1] * w;
+                        b += (int64_t) px[2] * w;
+                    }
+                    drow[x * 3 + 0] = clip_u8(r);
+                    drow[x * 3 + 1] = clip_u8(g);
+                    drow[x * 3 + 2] = clip_u8(b);
+                }
+            }
+        };
+
+        auto pass_vert = [&](const uint8_t * src_buf, int cols,
+                             const std::vector<int> & bounds_y, const std::vector<int32_t> & weights_y, int ksize_y,
+                             int out_h, uint8_t * out_buf) {
+            for (int y = 0; y < out_h; ++y) {
+                const int ymin = bounds_y[y * 2 + 0];
+                const int count = bounds_y[y * 2 + 1];
+                const int32_t * k = weights_y.data() + (size_t) y * (size_t) ksize_y;
+                uint8_t * drow = out_buf + (size_t) y * (size_t) cols * 3;
+                for (int x = 0; x < cols; ++x) {
+                    int64_t r = half_lsb, g = half_lsb, b = half_lsb;
+                    for (int j = 0; j < count; ++j) {
+                        const uint8_t * px = src_buf + ((size_t) (ymin + j) * (size_t) cols + (size_t) x) * 3;
+                        const int64_t w = k[j];
+                        r += (int64_t) px[0] * w;
+                        g += (int64_t) px[1] * w;
+                        b += (int64_t) px[2] * w;
+                    }
+                    drow[x * 3 + 0] = clip_u8(r);
+                    drow[x * 3 + 1] = clip_u8(g);
+                    drow[x * 3 + 2] = clip_u8(b);
+                }
+            }
+        };
+
+        std::vector<int> bounds_x, bounds_y;
+        std::vector<int32_t> weights_x, weights_y;
+        int ksize_x = 0, ksize_y = 0;
+        if (need_horizontal) {
+            build_coeffs(src_w, target_width, bounds_x, weights_x, ksize_x);
+        }
+        if (need_vertical) {
+            build_coeffs(src_h, target_height, bounds_y, weights_y, ksize_y);
+        }
+
+        if (need_horizontal && need_vertical) {
+            // Pillow runs the vertical pass first when height shrinks more than twice as much as width.
+            const bool horizontal_first = !((src_h - target_height) > 0 &&
+                                            (src_h - target_height) > (src_w - target_width) * 2);
+            if (horizontal_first) {
+                std::vector<uint8_t> tmp(3 * (size_t) target_width * (size_t) src_h);
+                pass_horiz(img.buf.data(), src_w, src_h, bounds_x, weights_x, ksize_x, target_width, tmp.data());
+                pass_vert(tmp.data(), target_width, bounds_y, weights_y, ksize_y, target_height, dst.buf.data());
+            } else {
+                std::vector<uint8_t> tmp(3 * (size_t) src_w * (size_t) target_height);
+                pass_vert(img.buf.data(), src_w, bounds_y, weights_y, ksize_y, target_height, tmp.data());
+                pass_horiz(tmp.data(), src_w, target_height, bounds_x, weights_x, ksize_x, target_width, dst.buf.data());
+            }
+        } else if (need_horizontal) {
+            pass_horiz(img.buf.data(), src_w, src_h, bounds_x, weights_x, ksize_x, target_width, dst.buf.data());
+        } else {
+            pass_vert(img.buf.data(), src_w, bounds_y, weights_y, ksize_y, target_height, dst.buf.data());
+        }
+
         return true;
     }
 };
@@ -6603,48 +6853,63 @@ private:
     }
 };
 
-// transformers' get_aspect_ratio_preserving_size: the patch grid closest to the input aspect ratio under the token cap
-static clip_image_size muse_glimmer_grid_size(int img_w, int img_h, int patch_hw, int max_tokens) {
-    double i_nph = (double) img_h / patch_hw;
-    double i_npw = (double) img_w / patch_hw;
-    const double ratio = i_nph > 0.0 ? i_npw / i_nph : 1.0;
-    if (i_nph * i_npw > (double) max_tokens) {
-        i_nph = std::sqrt((double) max_tokens / ratio);
-        i_npw = i_nph * ratio;
-    }
-    const int hs[2] = { (int) std::floor(i_nph), (int) std::ceil(i_nph) };
-    const int ws[2] = { (int) std::floor(i_npw), (int) std::ceil(i_npw) };
-    const double target_ar = (double) img_h / (double) img_w;
-    int    best_nph = -1;
-    int    best_npw = -1;
-    double best_d   = 0.0;
-    for (int a = 0; a < 2; ++a) {
-        for (int b = 0; b < 2; ++b) {
-            const int nph = hs[a];
-            const int npw = ws[b];
-            if (nph < 1 || npw < 1 || nph * npw > max_tokens) {
-                continue;
-            }
-            const double d = std::fabs((double) nph / (double) npw - target_ar);
-            if (best_nph < 0 || d < best_d || (d == best_d && nph * npw > best_nph * best_npw)) {
-                best_nph = nph;
-                best_npw = npw;
-                best_d   = d;
-            }
-        }
-    }
-    if (best_nph < 0) {
-        best_nph = std::max(1, (int) std::lround(i_nph));
-        best_npw = std::max(1, (int) std::lround(i_npw));
-    }
-    return clip_image_size{ best_npw * patch_hw, best_nph * patch_hw };
-}
-
 bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, struct clip_image_f32_batch * res_imgs) {
     clip_image_size original_size{img->nx, img->ny};
     auto & params = ctx->model.hparams;
 
     switch (ctx->proj_type()) {
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int patch_hw   = params.patch_size * params.n_merge;
+                const int patch_area = patch_hw * patch_hw;
+                GGML_ASSERT(patch_area > 0 && params.image_max_pixels > 0);
+                const int max_tokens = params.image_max_pixels / patch_area;
+
+                double i_nph = (double) original_size.height / patch_hw;
+                double i_npw = (double) original_size.width  / patch_hw;
+                const double ratio = i_nph > 0.0 ? i_npw / i_nph : 1.0;
+                if (i_nph * i_npw > (double) max_tokens) {
+                    i_nph = std::sqrt((double) max_tokens / ratio);
+                    i_npw = i_nph * ratio;
+                }
+                const int hs[2] = { (int) std::floor(i_nph), (int) std::ceil(i_nph) };
+                const int ws[2] = { (int) std::floor(i_npw), (int) std::ceil(i_npw) };
+                const double target_ar = (double) original_size.height / (double) original_size.width;
+                int    best_nph = -1;
+                int    best_npw = -1;
+                double best_d   = 0.0;
+                for (int a = 0; a < 2; ++a) {
+                    for (int b = 0; b < 2; ++b) {
+                        const int nph = hs[a];
+                        const int npw = ws[b];
+                        if (nph < 1 || npw < 1 || nph * npw > max_tokens) {
+                            continue;
+                        }
+                        const double d = std::fabs((double) nph / (double) npw - target_ar);
+                        const int n_tokens      = nph * npw;
+                        const int best_n_tokens = best_nph * best_npw;
+                        if (best_nph < 0 || d < best_d || (d == best_d && n_tokens > best_n_tokens)) {
+                            best_nph = nph;
+                            best_npw = npw;
+                            best_d   = d;
+                        }
+                    }
+                }
+                if (best_nph < 0) {
+                    best_nph = std::max(1, (int) std::lround(i_nph));
+                    best_npw = std::max(1, (int) std::lround(i_npw));
+                }
+
+                const clip_image_size target_size = { best_npw * patch_hw, best_nph * patch_hw };
+                clip_image_u8 resized;
+                img_tool::resize(*img, resized, target_size, img_tool::RESIZE_ALGO_LANCZOS, false);
+
+                clip_image_f32_ptr res(clip_image_f32_init());
+                normalize_image_u8_to_f32(resized, *res, params.image_mean, params.image_std);
+                res_imgs->entries.push_back(std::move(res));
+            } break;
+
         case PROJECTOR_TYPE_INKLING2V:
             {
                 // pad to a multiple of patch_size * n_merge; black = -1.0
@@ -6739,20 +7004,6 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
                 // clip_image_f32_ptr res(clip_image_f32_init());
                 normalize_image_u8_to_f32(resized, *img_f32, params.image_mean, params.image_std);
                 // res_imgs->data[0] = *res;
-                res_imgs->entries.push_back(std::move(img_f32));
-            } break;
-
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
-        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
-            {
-                const int patch_hw   = params.patch_size * params.n_merge;
-                const int max_tokens = params.image_max_pixels / (patch_hw * patch_hw);
-                GGML_ASSERT(max_tokens > 0);
-                const clip_image_size target = muse_glimmer_grid_size(original_size.width, original_size.height, patch_hw, max_tokens);
-                clip_image_u8 resized;
-                img_tool::resize(*img, resized, target, img_tool::RESIZE_ALGO_LANCZOS, false);
-                clip_image_f32_ptr img_f32(clip_image_f32_init());
-                normalize_image_u8_to_f32(resized, *img_f32, params.image_mean, params.image_std);
                 res_imgs->entries.push_back(std::move(img_f32));
             } break;
 
@@ -7188,7 +7439,7 @@ const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
 int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * img) {
     const auto & params = ctx->model.hparams;
     const int n_total = clip_n_output_tokens(ctx, img);
-    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL) {
         return img->nx / (params.patch_size * 2);
     }
     if (ctx->proj_type() == PROJECTOR_TYPE_GEMMA4V || ctx->proj_type() == PROJECTOR_TYPE_GEMMA4UV) {
@@ -7199,7 +7450,7 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
 
 int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * img) {
     const auto & params = ctx->model.hparams;
-    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL) {
         return img->ny / (params.patch_size * 2);
     }
     if (ctx->proj_type() == PROJECTOR_TYPE_GEMMA4V || ctx->proj_type() == PROJECTOR_TYPE_GEMMA4UV) {
@@ -7264,8 +7515,6 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_MINIMAX_M3_VL:
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_MIMOVL:
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
-        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 // dynamic size (2 conv, so double patch size)
                 int x_patch = img->nx / (params.patch_size * 2);
@@ -7287,6 +7536,8 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_KIMIVL:
         case PROJECTOR_TYPE_KIMIK25:
         case PROJECTOR_TYPE_INKLING2V:
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 // dynamic size
                 int out_patch_size = params.patch_size * ctx->model.hparams.n_merge;
@@ -7695,71 +7946,6 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_input_i32("mimo_audio_local_positions", local_positions);
                 set_mask("mimo_audio_local_mask", n_padded, n_padded, [group_size](int q, int k) { return q / group_size == k / group_size; });
             } break;
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
-        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
-            {
-                const int grid_w = pos_w;
-                const int grid_h = pos_h;
-                const int n_tok  = grid_w * grid_h;
-                const int win    = (int) std::sqrt((double) model.position_embeddings->ne[1]);
-                const int f      = hparams.n_merge;
-
-                std::vector<int32_t> sp_perm;
-                sp_perm.reserve(n_tok);
-                std::vector<int> sp_lens;
-                for (int wy = 0; wy < (grid_h + win - 1) / win; wy++) {
-                    for (int wx = 0; wx < (grid_w + win - 1) / win; wx++) {
-                        int cnt = 0;
-                        for (int hh = 0; hh < win; hh++) {
-                            for (int ww = 0; ww < win; ww++) {
-                                const int gy = wy * win + hh;
-                                const int gx = wx * win + ww;
-                                if (gy < grid_h && gx < grid_w) {
-                                    sp_perm.push_back(gy * grid_w + gx);
-                                    cnt++;
-                                }
-                            }
-                        }
-                        if (cnt > 0) {
-                            sp_lens.push_back(cnt);
-                        }
-                    }
-                }
-                std::vector<int32_t> rpos_w(n_tok), rpos_h(n_tok), inv_perm(n_tok);
-                for (int i = 0; i < n_tok; i++) {
-                    const int orig = sp_perm[i];
-                    rpos_w[i] = orig % grid_w + 1;
-                    rpos_h[i] = orig / grid_w + 1;
-                    inv_perm[orig] = i;
-                }
-                set_input_i32("muse_glimmer_sp_perm",  sp_perm);
-                set_input_i32("muse_glimmer_inv_perm", inv_perm);
-                set_input_i32("muse_glimmer_pos_w",    rpos_w);
-                set_input_i32("muse_glimmer_pos_h",    rpos_h);
-
-                std::vector<float> mask((size_t) n_tok * n_tok, -INFINITY);
-                int off = 0;
-                for (int s : sp_lens) {
-                    for (int a = 0; a < s; a++) {
-                        std::fill_n(mask.begin() + (size_t) (off + a) * n_tok + off, s, 0.0f);
-                    }
-                    off += s;
-                }
-                set_input_f32("muse_glimmer_mask", mask);
-
-                std::vector<int32_t> ds_perm;
-                ds_perm.reserve(n_tok);
-                for (int oy = 0; oy < grid_h / f; oy++) {
-                    for (int ox = 0; ox < grid_w / f; ox++) {
-                        for (int ry = 0; ry < f; ry++) {
-                            for (int rx = 0; rx < f; rx++) {
-                                ds_perm.push_back((oy * f + ry) * grid_w + (ox * f + rx));
-                            }
-                        }
-                    }
-                }
-                set_input_i32("muse_glimmer_ds_perm", ds_perm);
-            } break;
         case PROJECTOR_TYPE_MIMOVL:
             {
                 const int merge      = hparams.n_merge;
@@ -7848,6 +8034,111 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_input_i32("mimovl_idx_col",       idx_col);
                 set_input_i32("mimovl_idx_col_inv",   idx_col_inv);
                 set_input_f32("window_mask",          mask);
+            } break;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int grid_w = pos_w;
+                const int grid_h = pos_h;
+                const int n_tok  = grid_w * grid_h;
+                const int pgrid  = (int) std::sqrt((double) ctx->model.position_embeddings->ne[1]);
+                const int f      = ctx->model.hparams.n_merge;
+
+                const bool swap_pos_wh = ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER;
+                const int pos_w_out = swap_pos_wh ? grid_h : grid_w;
+                const int pos_h_out = swap_pos_wh ? grid_w : grid_h;
+                if (pos_w_out > pgrid || pos_h_out > pgrid) {
+                    auto edge_scale = [](int idx, int in_size, int out_size) -> float {
+                        const double x = ((double) idx + 0.5) * (double) in_size / (double) out_size - 0.5;
+                        if (x < 0.0) {
+                            return (float) (1.0 + x);
+                        }
+                        if (x > (double) (in_size - 1)) {
+                            return (float) ((double) in_size - x);
+                        }
+                        return 1.0f;
+                    };
+                    std::vector<float> pos_scale(n_tok);
+                    for (int oy = 0; oy < pos_h_out; ++oy) {
+                        const float sy = edge_scale(oy, pgrid, pos_h_out);
+                        for (int ox = 0; ox < pos_w_out; ++ox) {
+                            pos_scale[(size_t) oy * (size_t) pos_w_out + (size_t) ox] =
+                                sy * edge_scale(ox, pgrid, pos_w_out);
+                        }
+                    }
+                    set_input_f32("muse_glimmer_pos_scale", pos_scale);
+                }
+
+                const bool use_window_attn = grid_w > pgrid || grid_h > pgrid;
+                std::vector<int32_t> rpos_w(n_tok);
+                std::vector<int32_t> rpos_h(n_tok);
+                if (use_window_attn) {
+                    std::vector<int32_t> sp_perm;
+                    sp_perm.reserve(n_tok);
+                    auto push_tile = [&](int wy, int wx) {
+                        for (int hh = 0; hh < pgrid; ++hh) {
+                            const int gy = wy * pgrid + hh;
+                            if (gy >= grid_h) break;
+                            for (int ww = 0; ww < pgrid; ++ww) {
+                                const int gx = wx * pgrid + ww;
+                                if (gx >= grid_w) break;
+                                sp_perm.push_back(gy * grid_w + gx);
+                            }
+                        }
+                    };
+                    const int full_h = grid_h / pgrid;
+                    const int rem_h  = grid_h % pgrid;
+                    const int full_w = grid_w / pgrid;
+                    const int rem_w  = grid_w % pgrid;
+                    for (int wy = 0; wy < full_h; ++wy) {
+                        for (int wx = 0; wx < full_w; ++wx) {
+                            push_tile(wy, wx);
+                        }
+                    }
+                    if (rem_w > 0) {
+                        for (int wy = 0; wy < full_h; ++wy) {
+                            push_tile(wy, full_w);
+                        }
+                    }
+                    if (rem_h > 0) {
+                        for (int wx = 0; wx < full_w; ++wx) {
+                            push_tile(full_h, wx);
+                        }
+                    }
+                    if (rem_h > 0 && rem_w > 0) {
+                        push_tile(full_h, full_w);
+                    }
+
+                    std::vector<int32_t> inv_perm(n_tok);
+                    for (int i = 0; i < n_tok; ++i) {
+                        const int orig = sp_perm[i];
+                        rpos_w[i] = (orig % grid_w) + 1;
+                        rpos_h[i] = (orig / grid_w) + 1;
+                        inv_perm[orig] = i;
+                    }
+                    set_input_i32("muse_glimmer_sp_perm",  sp_perm);
+                    set_input_i32("muse_glimmer_inv_perm", inv_perm);
+                } else {
+                    for (int i = 0; i < n_tok; ++i) {
+                        rpos_w[i] = (i % grid_w) + 1;
+                        rpos_h[i] = (i / grid_w) + 1;
+                    }
+                }
+                set_input_i32("muse_glimmer_pos_w", rpos_w);
+                set_input_i32("muse_glimmer_pos_h", rpos_h);
+
+                std::vector<int32_t> dsp;
+                dsp.reserve(n_tok);
+                for (int oy = 0; oy < grid_h / f; ++oy) {
+                    for (int ox = 0; ox < grid_w / f; ++ox) {
+                        for (int ry = 0; ry < f; ++ry) {
+                            for (int rx = 0; rx < f; ++rx) {
+                                dsp.push_back((oy * f + ry) * grid_w + (ox * f + rx));
+                            }
+                        }
+                    }
+                }
+                set_input_i32("muse_glimmer_ds_perm", dsp);
             } break;
         case PROJECTOR_TYPE_INKLING2V:
             {
@@ -8191,9 +8482,6 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_3_b->ne[0];
         case PROJECTOR_TYPE_MIMOVL:
             return ctx->model.mm_1_w->ne[1];
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
-        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
-            return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_QWEN3VL:
             // main path + deepstack paths
             return ctx->model.mm_1_b->ne[0] * (1 + ctx->model.n_deepstack_layers);
@@ -8223,6 +8511,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_DEEPSEEK4V:
         case PROJECTOR_TYPE_DEEPSEEK41:
         case PROJECTOR_TYPE_INKLING2V:
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_COGVLM:
         case PROJECTOR_TYPE_GLM4V:
