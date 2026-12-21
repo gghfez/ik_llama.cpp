@@ -1438,15 +1438,31 @@ struct clip_graph {
             sp_mask = ggml_cast(ctx0, sp_mask, GGML_TYPE_F16);
         }
 
-        // learned pos-emb grid, bilinearly resized with height and width swapped (as the reference does)
+        // learned pos-emb grid, bilinearly resized. Glimmer-1 resizes with height and width swapped
+        // (as its reference does); 1.5 ("ij" pos encoding) resizes in row-major order without the swap
+        const bool swap_pos_wh = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
         const int n_per_side = (int) std::sqrt((double) model.position_embeddings->ne[1]);
         ggml_tensor * pos_embd = ggml_reshape_3d(ctx0, model.position_embeddings, n_embd, n_per_side, n_per_side);
         pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);
-        pos_embd = ggml_interpolate(ctx0, pos_embd, n_patches_y, n_patches_x, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
+        pos_embd = ggml_interpolate(ctx0, pos_embd,
+                swap_pos_wh ? n_patches_y : n_patches_x,
+                swap_pos_wh ? n_patches_x : n_patches_y, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
         pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
         pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
 
-        ggml_tensor * x = build_inp();
+        // 1.5 mmprojs split the pt=2 temporal Conv3d kernel into two conv2d slabs; a still image
+        // fills both frames, so the patch embedding is the sum of the two convolutions
+        ggml_tensor * x = nullptr;
+        if (model.patch_embeddings_1) {
+            ggml_tensor * inp_raw = build_inp_raw();
+            x = ggml_add(ctx0,
+                    ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
+                    ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
+            x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+            x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+        } else {
+            x = build_inp();
+        }
         x = ggml_add(ctx0, x, pos_embd);
         x = ggml_get_rows(ctx0, x, sp_perm);
         cb(x, "after_sp_perm", -1);
@@ -4246,6 +4262,7 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
                 res = graph.build_mimovl();
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 res = graph.build_muse_glimmer();
             } break;
@@ -4764,6 +4781,7 @@ struct clip_model_loader {
                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_MUSE_GLIMMER:
+                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                     {
                         hparams.n_merge = 2;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
@@ -5228,6 +5246,7 @@ struct clip_model_loader {
                     model.mm_eoi = get_tensor(string_format(TN_TOK_GLM_EOI, "weight"));
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
                     model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, "weight"));
@@ -6724,6 +6743,7 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
             } break;
 
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 const int patch_hw   = params.patch_size * params.n_merge;
                 const int max_tokens = params.image_max_pixels / (patch_hw * patch_hw);
@@ -7168,7 +7188,7 @@ const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
 int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * img) {
     const auto & params = ctx->model.hparams;
     const int n_total = clip_n_output_tokens(ctx, img);
-    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER) {
+    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
         return img->nx / (params.patch_size * 2);
     }
     if (ctx->proj_type() == PROJECTOR_TYPE_GEMMA4V || ctx->proj_type() == PROJECTOR_TYPE_GEMMA4UV) {
@@ -7179,7 +7199,7 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
 
 int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * img) {
     const auto & params = ctx->model.hparams;
-    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER) {
+    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_MIMOVL || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER || ctx->proj_type() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
         return img->ny / (params.patch_size * 2);
     }
     if (ctx->proj_type() == PROJECTOR_TYPE_GEMMA4V || ctx->proj_type() == PROJECTOR_TYPE_GEMMA4UV) {
@@ -7245,6 +7265,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_MIMOVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 // dynamic size (2 conv, so double patch size)
                 int x_patch = img->nx / (params.patch_size * 2);
@@ -7675,6 +7696,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_mask("mimo_audio_local_mask", n_padded, n_padded, [group_size](int q, int k) { return q / group_size == k / group_size; });
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 const int grid_w = pos_w;
                 const int grid_h = pos_h;
@@ -8170,6 +8192,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_MIMOVL:
             return ctx->model.mm_1_w->ne[1];
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_QWEN3VL:
             // main path + deepstack paths
