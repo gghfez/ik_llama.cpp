@@ -921,6 +921,14 @@ extern "C" {
     LLAMA_API const int32_t *      llama_jlens_layers  (const struct llama_jlens * jl);
     LLAMA_API bool                 llama_jlens_has_layer(const struct llama_jlens * jl, int32_t layer);
 
+    // Residual streams the lens reads (jlens.n_streams): 1, or the hyper-connection count of
+    // an mHC model, whose l_out residual is [n_embd, n_streams] per token and whose J_l are
+    // [n_embd * n_streams -> n_embd]. Every residual row passed to or returned by the calls
+    // below (residuals, out_vecs, intervention vectors) is llama_jlens_row_dim floats long,
+    // the token's streams concatenated stream-major.
+    LLAMA_API int32_t              llama_jlens_n_streams(const struct llama_jlens * jl);
+    LLAMA_API int32_t              llama_jlens_row_dim  (const struct llama_jlens * jl);
+
     // Compute lens logits for a single position.
     LLAMA_API bool llama_jlens_compute(
             struct llama_context * ctx,

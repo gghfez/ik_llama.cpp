@@ -23,8 +23,10 @@
 // data[layer] is indexed by row in the decoded batch view - which is what
 // populate_jlens_probs()'s idx refers to.
 struct jlens_capture {
-    bool   want   = false;                        // set per-decode when any slot needs jlens
-    int    n_embd = 0;
+    bool   want      = false;                     // set per-decode when any slot needs jlens
+    int    n_embd    = 0;                         // floats per captured row: d_model * n_streams (llama_jlens_row_dim)
+    int    d_model   = 0;                         // model n_embd
+    int    n_streams = 1;                         // mHC streams per token in l_out ([d_model, n_streams, n_tok])
     size_t n_rows = 0;                            // rows in the batch view being decoded
     std::vector<char> is_layer;                   // membership by layer id (fitted source layers)
     std::unordered_map<int, std::vector<float>> data;      // layer id -> [n_rows * n_embd], batch-view order

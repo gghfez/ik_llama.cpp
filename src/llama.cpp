@@ -12204,9 +12204,13 @@ int32_t llama_control_vector_apply(struct llama_context * lctx, const float * da
 
 struct llama_jlens {
     int32_t d_model   = 0;
+    int32_t n_streams = 1; // hyper-connection streams read per residual row (jlens.n_streams)
     int32_t n_prompts = 0;
     std::vector<int32_t> source_layers; // sorted layer ids
-    std::vector<struct ggml_tensor *> tensors; // J_l, parallel to source_layers; ne = [d_model, d_model]
+    std::vector<struct ggml_tensor *> tensors; // J_l, parallel to source_layers; ne = [d_model * n_streams, d_model]
+
+    // floats per captured residual row: the token's streams concatenated stream-major
+    int64_t row_dim() const { return (int64_t) d_model * n_streams; }
     std::vector<ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
 
@@ -12241,7 +12245,8 @@ struct llama_jlens {
     void graph_buf(std::vector<uint8_t> & buf, void ** mem_buffer, size_t * mem_size) {
         if (buf.empty()) {
             const size_t n = source_layers.size();
-            buf.resize(ggml_tensor_overhead() * (n * 8 + 16) + ggml_graph_overhead() + 32);
+            // per layer: ~8 readout nodes, plus 2 * n_streams + 1 for the no-J stream collapse
+            buf.resize(ggml_tensor_overhead() * (n * (8 + 2 * (size_t) n_streams + 1) + 16) + ggml_graph_overhead() + 32);
         }
         const uintptr_t raw = (uintptr_t) buf.data();
         const size_t    off = (16 - (raw % 16)) % 16;
@@ -12255,6 +12260,18 @@ struct llama_jlens {
         return (int)(it - source_layers.begin());
     }
 };
+
+// Plain logit lens (no J) on an mHC residual [d_model * n_streams, n]: average the streams back to
+// [d_model, n], exactly as the model collapses them before its output norm.
+static struct ggml_tensor * llama_jlens_collapse_streams(ggml_context * ctx0, struct ggml_tensor * x, int64_t d_model, int32_t n_streams) {
+    if (n_streams <= 1) return x;
+    struct ggml_tensor * sum = nullptr;
+    for (int32_t s = 0; s < n_streams; s++) {
+        struct ggml_tensor * v = ggml_view_2d(ctx0, x, d_model, x->ne[1], x->nb[1], (size_t) s * d_model * ggml_element_size(x));
+        sum = sum ? ggml_add(ctx0, sum, v) : ggml_cont(ctx0, v);
+    }
+    return ggml_scale(ctx0, sum, 1.0f / n_streams);
+}
 
 // Run a jlens readout graph with CUDA graphs off on the context's backends. Avoids memory leak.
 static ggml_status llama_jlens_sched_compute(llama_context * ctx, ggml_backend_sched_t sched, ggml_cgraph * gf) {
@@ -12304,8 +12321,22 @@ struct llama_jlens * llama_jlens_load(const char * path, const struct llama_mode
         return fail("model has no output / output_norm tensor to unembed through");
     }
 
+    // mHC models carry n_streams residual copies per token; their lens maps all of them to d_model
+    int32_t n_streams = 1;
+    const int kid_ns = gguf_find_key(gguf, "jlens.n_streams");
+    if (kid_ns >= 0) n_streams = (int32_t) gguf_get_val_u32(gguf, kid_ns);
+    const int32_t model_streams = (int32_t) std::max<uint32_t>({1u, model->hparams.dsv4_hc_mult, model->hparams.mhc_num_stream});
+    if (n_streams != model_streams) {
+        LLAMA_LOG_ERROR("%s: jlens n_streams=%d but the model's residual has %d stream(s) (%s)\n",
+                __func__, n_streams, model_streams, path);
+        gguf_free(gguf);
+        ggml_free(ctx_src);
+        return nullptr;
+    }
+
     auto * jl = new llama_jlens();
-    jl->d_model = d_model;
+    jl->d_model   = d_model;
+    jl->n_streams = n_streams;
     const int kid_np = gguf_find_key(gguf, "jlens.n_prompts");
     if (kid_np >= 0) jl->n_prompts = gguf_get_val_u32(gguf, kid_np);
 
@@ -12362,11 +12393,11 @@ struct llama_jlens * llama_jlens_load(const char * path, const struct llama_mode
         if (layer < 0) { ggml_free(ctx_dst); delete jl; return fail("unparsable jlens.J.<layer> tensor"); }
 
         struct ggml_tensor * src = ggml_get_tensor(ctx_src, name);
-        if (ggml_n_dims(src) != 2 || src->ne[0] != d_model || src->ne[1] != d_model) {
+        if (ggml_n_dims(src) != 2 || src->ne[0] != jl->row_dim() || src->ne[1] != d_model) {
             ggml_free(ctx_dst); delete jl;
-            return fail("jlens.J.<layer> must be [d_model, d_model]");
+            return fail("jlens.J.<layer> must be [d_model * n_streams, d_model]");
         }
-        struct ggml_tensor * dst = ggml_new_tensor_2d(ctx_dst, src->type, d_model, d_model);
+        struct ggml_tensor * dst = ggml_new_tensor_2d(ctx_dst, src->type, src->ne[0], d_model);
         ggml_set_name(dst, name);
         loaded.emplace_back(layer, src);
     }
@@ -12389,8 +12420,8 @@ struct llama_jlens * llama_jlens_load(const char * path, const struct llama_mode
         jl->tensors.push_back(dst);
     }
 
-    LLAMA_LOG_INFO("%s: loaded jlens: d_model=%d, n_prompts=%d, %d layers [%d..%d], buffer=%s\n",
-            __func__, jl->d_model, jl->n_prompts, (int) jl->source_layers.size(),
+    LLAMA_LOG_INFO("%s: loaded jlens: d_model=%d, n_streams=%d, n_prompts=%d, %d layers [%d..%d], buffer=%s\n",
+            __func__, jl->d_model, jl->n_streams, jl->n_prompts, (int) jl->source_layers.size(),
             jl->source_layers.front(), jl->source_layers.back(),
             ggml_backend_buffer_name(buf));
 
@@ -12407,6 +12438,14 @@ int32_t llama_jlens_n_layers(const struct llama_jlens * jl) {
 
 const int32_t * llama_jlens_layers(const struct llama_jlens * jl) {
     return (jl && !jl->source_layers.empty()) ? jl->source_layers.data() : nullptr;
+}
+
+int32_t llama_jlens_n_streams(const struct llama_jlens * jl) {
+    return jl ? jl->n_streams : 0;
+}
+
+int32_t llama_jlens_row_dim(const struct llama_jlens * jl) {
+    return jl ? (int32_t) jl->row_dim() : 0;
 }
 
 bool llama_jlens_has_layer(const struct llama_jlens * jl, int32_t layer) {
@@ -12448,7 +12487,8 @@ bool llama_jlens_compute(
     ggml_context * ctx0 = ggml_init(ip);
     if (!ctx0) return false;
 
-    struct ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_layers);
+    const int64_t n_row = jl->row_dim();
+    struct ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_row, n_layers);
     ggml_set_name(h, "jlens_h");
     ggml_set_input(h);
 
@@ -12456,11 +12496,12 @@ bool llama_jlens_compute(
     std::vector<struct ggml_tensor *> outs(n_layers, nullptr);
 
     for (int i = 0; i < n_layers; i++) {
-        struct ggml_tensor * hi = ggml_view_2d(ctx0, h, n_embd, 1, h->nb[1], (size_t) i * h->nb[1]);
+        struct ggml_tensor * hi = ggml_view_2d(ctx0, h, n_row, 1, h->nb[1], (size_t) i * h->nb[1]);
         // J is F16: on CUDA the residual is converted to F16 for the product, so massive activations
         // (|h| > 65504 become inf -> NaN readout. J is linear, normalize h to unit RMS first.
         if (use_jacobian) hi = ggml_rms_norm(ctx0, hi, 1e-12f);
-        struct ggml_tensor * t  = use_jacobian ? ggml_mul_mat(ctx0, Js[i], hi) : hi; // h_i @ J_i^T
+        struct ggml_tensor * t  = use_jacobian ? ggml_mul_mat(ctx0, Js[i], hi)             // h_i @ J_i^T
+                                               : llama_jlens_collapse_streams(ctx0, hi, n_embd, jl->n_streams);
         // final norm (RMS or LayerNorm) * output_norm, then unembed.
         struct ggml_tensor * n = use_rms ? ggml_rms_norm(ctx0, t, eps) : ggml_norm(ctx0, t, eps);
         n = ggml_mul(ctx0, n, model.output_norm);
@@ -12490,7 +12531,7 @@ bool llama_jlens_compute(
         return false;
     }
 
-    ggml_backend_tensor_set(h, residuals, 0, (size_t) n_embd * n_layers * sizeof(float));
+    ggml_backend_tensor_set(h, residuals, 0, (size_t) n_row * n_layers * sizeof(float));
 
     const ggml_status st = llama_jlens_sched_compute(ctx, jl->sched, gf);
     if (st != GGML_STATUS_SUCCESS) {
@@ -12540,8 +12581,9 @@ bool llama_jlens_compute_batch(
     ggml_context * ctx0 = ggml_init(ip);
     if (!ctx0) return false;
 
-    // one input block per layer: [n_embd, n_pos], laid out layer-major
-    struct ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, (int64_t) n_layers * n_pos);
+    // one input block per layer: [row_dim, n_pos], laid out layer-major
+    const int64_t n_row = jl->row_dim();
+    struct ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_row, (int64_t) n_layers * n_pos);
     ggml_set_name(h, "jlens_h_batch");
     ggml_set_input(h);
 
@@ -12549,11 +12591,12 @@ bool llama_jlens_compute_batch(
     std::vector<struct ggml_tensor *> outs(n_layers, nullptr);
 
     for (int i = 0; i < n_layers; i++) {
-        struct ggml_tensor * hi = ggml_view_2d(ctx0, h, n_embd, n_pos, h->nb[1],
+        struct ggml_tensor * hi = ggml_view_2d(ctx0, h, n_row, n_pos, h->nb[1],
                                                (size_t) i * n_pos * h->nb[1]);
         // unit-RMS h keeps the F16 product finite; exact because the final norm is scale-invariant
         if (use_jacobian) hi = ggml_rms_norm(ctx0, hi, 1e-12f);
-        struct ggml_tensor * t  = use_jacobian ? ggml_mul_mat(ctx0, Js[i], hi) : hi;
+        struct ggml_tensor * t  = use_jacobian ? ggml_mul_mat(ctx0, Js[i], hi)
+                                               : llama_jlens_collapse_streams(ctx0, hi, n_embd, jl->n_streams);
         struct ggml_tensor * n  = use_rms ? ggml_rms_norm(ctx0, t, eps) : ggml_norm(ctx0, t, eps);
         n = ggml_mul(ctx0, n, model.output_norm);
         struct ggml_tensor * l = ggml_mul_mat(ctx0, model.output, n);
@@ -12583,7 +12626,7 @@ bool llama_jlens_compute_batch(
         return false;
     }
 
-    ggml_backend_tensor_set(h, residuals, 0, (size_t) n_embd * n_layers * n_pos * sizeof(float));
+    ggml_backend_tensor_set(h, residuals, 0, (size_t) n_row * n_layers * n_pos * sizeof(float));
 
     const ggml_status st = llama_jlens_sched_compute(ctx, jl->sched, gf);
     if (st != GGML_STATUS_SUCCESS) {
@@ -12691,6 +12734,7 @@ bool llama_jlens_topk(
 
     const llama_model & model = ctx->model;
     const int64_t n_embd  = model.hparams.n_embd;
+    const int64_t n_row   = jl->row_dim();
     const int64_t n_vocab = model.hparams.n_vocab;
     k = (int32_t) std::min<int64_t>(k, n_vocab);
 
@@ -12738,17 +12782,17 @@ bool llama_jlens_topk(
         if (!ctx0) return false;
 
         // rows are layer-major: row = layer * n_p + pos
-        struct ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_rows);
+        struct ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_row, n_rows);
         ggml_set_name(h, "jlens_h_topk");
         ggml_set_input(h);
 
-        struct ggml_tensor * t = h;
+        struct ggml_tensor * t = use_jacobian ? h : llama_jlens_collapse_streams(ctx0, h, n_embd, jl->n_streams);
         if (use_jacobian) {
             // unit-RMS h keeps the F16 product finite; exact because the final norm is scale-invariant
             struct ggml_tensor * hn = ggml_rms_norm(ctx0, h, 1e-12f);
             std::vector<struct ggml_tensor *> parts(n_layers);
             for (int i = 0; i < n_layers; i++) {
-                struct ggml_tensor * hi = ggml_view_2d(ctx0, hn, n_embd, n_p, hn->nb[1], (size_t) i * n_p * hn->nb[1]);
+                struct ggml_tensor * hi = ggml_view_2d(ctx0, hn, n_row, n_p, hn->nb[1], (size_t) i * n_p * hn->nb[1]);
                 parts[i] = ggml_mul_mat(ctx0, Js[i], hi);
             }
             // pairwise concat back into one [n_embd, n_rows] block for a single lm_head product
@@ -12800,8 +12844,8 @@ bool llama_jlens_topk(
         }
 
         for (int i = 0; i < n_layers; i++) {
-            ggml_backend_tensor_set(h, residuals + ((size_t) i * n_pos + p0) * n_embd,
-                                    (size_t) i * n_p * n_embd * sizeof(float), (size_t) n_p * n_embd * sizeof(float));
+            ggml_backend_tensor_set(h, residuals + ((size_t) i * n_pos + p0) * n_row,
+                                    (size_t) i * n_p * n_row * sizeof(float), (size_t) n_p * n_row * sizeof(float));
         }
 
         const ggml_status st = llama_jlens_sched_compute(ctx, jl->sched, gf);
@@ -12844,7 +12888,6 @@ bool llama_jlens_vectors(
     if (!ctx || !jl || n_layers <= 0 || !layers || !out_vecs) return false;
 
     const llama_model & model = ctx->model;
-    const int64_t n_embd  = model.hparams.n_embd;
     const int64_t n_vocab = model.hparams.n_vocab;
 
     if (token < 0 || token >= (llama_token) n_vocab) {
@@ -12922,14 +12965,15 @@ bool llama_jlens_vectors(
     }
 
     for (int i = 0; i < n_layers; i++) {
-        float * dst = out_vecs + (size_t) i * n_embd;
-        ggml_backend_tensor_get(outs[i], dst, 0, n_embd * sizeof(float));
+        const int64_t n_row = jl->row_dim();
+        float * dst = out_vecs + (size_t) i * n_row;
+        ggml_backend_tensor_get(outs[i], dst, 0, n_row * sizeof(float));
         if (unit) {
             double ss = 0.0;
-            for (int64_t j = 0; j < n_embd; j++) ss += (double) dst[j] * dst[j];
+            for (int64_t j = 0; j < n_row; j++) ss += (double) dst[j] * dst[j];
             const double nrm = std::sqrt(ss);
             if (nrm > 0.0) {
-                for (int64_t j = 0; j < n_embd; j++) dst[j] = (float)(dst[j] / nrm);
+                for (int64_t j = 0; j < n_row; j++) dst[j] = (float)(dst[j] / nrm);
             }
         }
     }

@@ -28,20 +28,24 @@ static bool jlens_check_mask_vocab(const llama_context* ctx, const json& j, cons
 
 // eval callback: copy the `l_out-<l>` residual rows for the lens's fitted layers into the capture buffer for the current decode batch.
 // l_out rows as float: with -sm graph, batches over 32 rows are reduced (and so arrive here) in f16/bf16
-static bool jlens_rows_supported(const struct ggml_tensor * t) {
+// A token's row is `w` floats: [d_model] per token, or [d_model, n_streams] for an mHC residual, so l_out must
+// be contiguous with d_model in ne[0] (and the streams in ne[1]); the token count comes from the element count.
+static bool jlens_rows_supported(const struct ggml_tensor * t, int d_model, int n_streams) {
     if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) return false;
-    return t->nb[0] == ggml_type_size(t->type) && t->nb[1] == (size_t) t->ne[0] * ggml_type_size(t->type);
+    if (!ggml_is_contiguous(t) || t->ne[0] != d_model) return false;
+    if (n_streams > 1 && t->ne[1] != n_streams) return false;
+    return ggml_nelements(t) % ((int64_t) d_model * n_streams) == 0;
 }
 
-static void jlens_get_rows(const struct ggml_tensor * t, size_t row0, size_t n_rows, float * out, std::vector<uint8_t> & raw) {
-    const size_t n  = n_rows * (size_t) t->ne[0];
+static void jlens_get_rows(const struct ggml_tensor * t, size_t row0, size_t n_rows, size_t w, float * out, std::vector<uint8_t> & raw) {
+    const size_t n  = n_rows * w;
     const size_t ts = ggml_type_size(t->type);
     if (t->type == GGML_TYPE_F32) {
-        ggml_backend_tensor_get(t, out, row0 * t->nb[1], n * ts);
+        ggml_backend_tensor_get(t, out, row0 * w * ts, n * ts);
         return;
     }
     raw.resize(n * ts);
-    ggml_backend_tensor_get(t, raw.data(), row0 * t->nb[1], n * ts);
+    ggml_backend_tensor_get(t, raw.data(), row0 * w * ts, n * ts);
     if (t->type == GGML_TYPE_F16) {
         ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw.data(), out, (int64_t) n);
     } else {
@@ -49,11 +53,11 @@ static void jlens_get_rows(const struct ggml_tensor * t, size_t row0, size_t n_r
     }
 }
 
-static void jlens_set_rows(struct ggml_tensor * t, size_t row0, size_t n_rows, const float * in, std::vector<uint8_t> & raw) {
-    const size_t n  = n_rows * (size_t) t->ne[0];
+static void jlens_set_rows(struct ggml_tensor * t, size_t row0, size_t n_rows, size_t w, const float * in, std::vector<uint8_t> & raw) {
+    const size_t n  = n_rows * w;
     const size_t ts = ggml_type_size(t->type);
     if (t->type == GGML_TYPE_F32) {
-        ggml_backend_tensor_set(t, in, row0 * t->nb[1], n * ts);
+        ggml_backend_tensor_set(t, in, row0 * w * ts, n * ts);
         return;
     }
     raw.resize(n * ts);
@@ -62,7 +66,7 @@ static void jlens_set_rows(struct ggml_tensor * t, size_t row0, size_t n_rows, c
     } else {
         ggml_fp32_to_bf16_row(in, (ggml_bf16_t *) raw.data(), (int64_t) n);
     }
-    ggml_backend_tensor_set(t, raw.data(), row0 * t->nb[1], n * ts);
+    ggml_backend_tensor_set(t, raw.data(), row0 * w * ts, n * ts);
 }
 
 static int server_jlens_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
@@ -84,12 +88,11 @@ static int server_jlens_cb_eval(struct ggml_tensor * t, bool ask, void * user_da
     const bool do_edit    = layer >= 0 && layer < (long) c->edit_layer.size() && c->edit_layer[layer];
     if (!do_capture && !do_edit) return true;
 
-    if (!jlens_rows_supported(t)) {
-        return true; // not a contiguous f32/f16/bf16 residual - leave the layer short
+    if (c->n_embd <= 0 || !jlens_rows_supported(t, c->d_model, c->n_streams)) {
+        return true; // not a contiguous f32/f16/bf16 residual of the lens's row shape - leave the layer short
     }
-    const size_t n_embd = t->ne[0];
-    const size_t n_tok  = t->ne[1];
-    c->n_embd = (int) n_embd;
+    const size_t n_embd = (size_t) c->n_embd;
+    const size_t n_tok  = (size_t) ggml_nelements(t) / n_embd;
 
     size_t & rows = c->rows_seen[layer];
     if (dup) {
@@ -111,7 +114,7 @@ static int server_jlens_cb_eval(struct ggml_tensor * t, bool ask, void * user_da
         auto & buf = c->data[layer];
         const size_t need = (rows + n_tok) * n_embd;
         if (buf.size() < need) buf.resize(need);
-        jlens_get_rows(t, 0, n_tok, buf.data() + rows * n_embd, c->raw);
+        jlens_get_rows(t, 0, n_tok, n_embd, buf.data() + rows * n_embd, c->raw);
     }
     rows += n_tok;
     c->last_rows = rows;
@@ -120,7 +123,7 @@ static int server_jlens_cb_eval(struct ggml_tensor * t, bool ask, void * user_da
 
 // Apply the intervention set to the rows of one ubatch of `l_out-<layer>`.
 void jlens_capture::apply_edits(struct ggml_tensor * t, int layer, size_t base_row, size_t n_tok) {
-    const size_t d = (size_t) t->ne[0];
+    const size_t d = (size_t) n_embd; // the token's whole row (all mHC streams), matching the lens vectors
 
     // 1) find the span of local columns that any edit touches
     size_t lo = n_tok, hi = 0;
@@ -140,7 +143,7 @@ void jlens_capture::apply_edits(struct ggml_tensor * t, int layer, size_t base_r
 
     const size_t n_cols = hi - lo;
     scratch.resize(n_cols * d);
-    jlens_get_rows(t, lo, n_cols, scratch.data(), raw);
+    jlens_get_rows(t, lo, n_cols, d, scratch.data(), raw);
 
     // 2) apply, in request order, per covered row
     std::vector<float> proj;
@@ -192,7 +195,7 @@ void jlens_capture::apply_edits(struct ggml_tensor * t, int layer, size_t base_r
         }
     }
 
-    jlens_set_rows(t, lo, n_cols, scratch.data(), raw);
+    jlens_set_rows(t, lo, n_cols, d, scratch.data(), raw);
 }
 
 // scratch buffer for the text history without media positions (the main loop is single-threaded)
@@ -495,6 +498,9 @@ bool server_context::load_model(const gpt_params& params_) {
         for (int i = 0; i < n; i++) max_layer = std::max(max_layer, src[i]);
         jlens_cap.is_layer.assign(max_layer + 1, 0);
         for (int i = 0; i < n; i++) jlens_cap.is_layer[src[i]] = 1;
+        jlens_cap.d_model   = llama_model_n_embd(model);
+        jlens_cap.n_streams = llama_jlens_n_streams(jlens);
+        jlens_cap.n_embd    = llama_jlens_row_dim(jlens);
 
         // --jlens-mask files, merged layer by layer
         jlens_mask.assign(max_layer + 1, {});
@@ -3029,7 +3035,7 @@ void server_context::populate_jlens_probs(const server_slot& slot, completion_to
         return;
     }
 
-    const int n_embd  = llama_model_n_embd(model);
+    const int n_embd  = llama_jlens_row_dim(jlens); // residual row width: d_model * n_streams
     const int n_vocab = llama_n_vocab(model);
 
     // gather captured residuals at this token's row; skip any layer whose residual wasn't captured.
@@ -3127,7 +3133,7 @@ void server_context::jlens_prompt_readout(server_slot& slot, const std::vector<i
                                           const std::vector<int32_t>& poss, const char * media) {
     if (jlens == nullptr || rows.empty()) return;
 
-    const int n_embd  = llama_model_n_embd(model);
+    const int n_embd  = llama_jlens_row_dim(jlens); // residual row width: d_model * n_streams
     const int n_vocab = llama_n_vocab(model);
 
     // resolve the layer set (same rules as the per-token readout)
@@ -3333,7 +3339,7 @@ bool server_context::parse_jlens_edits(const json& data, server_slot& slot, std:
         return false;
     }
 
-    const int n_embd  = llama_model_n_embd(model);
+    const int n_embd  = llama_jlens_row_dim(jlens); // residual row width: d_model * n_streams
     const int n_vocab = llama_n_vocab(model);
     const int n_layer = (int) jlens_cap.is_layer.size();
 
