@@ -116,6 +116,26 @@ Each generated token gets one entry:
 ```
 Prompt-probe results come back in `jlens_prompt_probabilities` with an extra `pos` field. Media positions have `id: -1` and `"media": "image"` or `"audio"`.
 
+### Frontends
+
+Three standalone browser viewers for J-lens readouts live in
+[`examples/server/public_jlens`](examples/server/public_jlens):
+
+- [`prompt.html`](examples/server/public_jlens/prompt.html) — text prompt, generated tokens, layer map and per-token readouts
+- [`images.html`](examples/server/public_jlens/images.html) — image token grid and per-position readouts
+- [`audio.html`](examples/server/public_jlens/audio.html) — audio spectrogram/token timeline and per-position readouts
+
+Serve them from the same server process (replaces the built-in web UI):
+
+```bash
+./build/bin/llama-server -m model.gguf --jlens model.jlens.gguf \
+  --path examples/server/public_jlens
+```
+
+Then open <http://localhost:8080/>. See
+[`examples/server/public_jlens/README.md`](examples/server/public_jlens/README.md)
+for requirements and page notes.
+
 #### Interventions
 
 > Works on /completions and /chat/completions endpoints
@@ -150,4 +170,3 @@ curl -s localhost:8080/completion -d '{
 - [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp)
 - [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
 - *(Jacobian lens paper citation pending)*
-

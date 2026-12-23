@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>J-lens Audio (/completion)</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg:     #0d1016;
+    --panel:  #151922;
+    --panel2: #1c212c;
+    --line:   #2a3040;
+    --ink:    #e8e6ef;
+    --muted:  #8a8fa3;
+    --pink:   #b96ee6;
+    --rose:   #e08ca0;
+    --orange: #f3bd3c;
+    --grad:   linear-gradient(135deg, var(--pink) 0%, var(--rose) 50%, var(--orange) 100%);
+    --error:  #ff6b7a;
+    --ok:     #5ee6b0;
+    --mono: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    --sans: 'Inter', system-ui, 'Helvetica Neue', Arial, sans-serif;
+    --lens-w: clamp(320px, 32vw, 620px);
+  }
+  * { box-sizing: border-box; }
+  ::selection { background: var(--rose); color: #120d18; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    background-image: radial-gradient(ellipse 60% 40% at 100% 0%, rgba(185,110,230,0.10), transparent 70%),
+                      radial-gradient(ellipse 50% 40% at 60% 100%, rgba(243,189,60,0.06), transparent 70%);
+    background-attachment: fixed;
+    color: var(--ink);
+    margin: 0;
+    padding: 18px 20px 28px calc(var(--lens-w) + 20px);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .grad-text { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  code { font-family: var(--mono); font-size: 0.92em; background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; color: var(--rose); }
+
+  /* ---------- Header ---------- */
+  .page-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+  .page-head h1 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
+  .page-head h1 code { font-size: 0.72em; font-weight: 600; vertical-align: middle; }
+  .page-head .meta { font-size: 11px; color: var(--muted); }
+
+  /* ---------- Panels ---------- */
+  .panel {
+    position: relative;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px 16px;
+    margin-bottom: 14px;
+  }
+  .panel::before {
+    content: ''; position: absolute; left: 12px; right: 12px; top: -1px; height: 2px;
+    background: var(--grad); border-radius: 2px; opacity: 0.8;
+  }
+  .panel-title { font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  .panel-title b { font-weight: 800; }
+
+  /* ---------- Form ---------- */
+  label { display: block; margin: 10px 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  input[type=text], input[type=number], textarea, select {
+    width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    color: var(--ink); padding: 7px 10px; font-family: var(--mono); font-size: 13px;
+  }
+  input::placeholder, textarea::placeholder { color: #565c6e; }
+  input:focus, textarea:focus, select:focus { outline: none; border-color: var(--rose); box-shadow: 0 0 0 3px rgba(224,140,160,0.18); }
+  input[type=range] { width: 100%; accent-color: var(--rose); cursor: pointer; }
+  textarea { min-height: 92px; resize: vertical; }
+  .row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+  .row > div { flex: 1; min-width: 110px; }
+  .chk { display: flex; align-items: center; gap: 6px; margin: 14px 0 6px; color: var(--ink); font-weight: 500; cursor: pointer; }
+  .chk input { accent-color: var(--rose); }
+
+  #drop {
+    margin-top: 4px; background: var(--bg); border: 2px dashed var(--line); border-radius: 10px;
+    padding: 16px; text-align: center; cursor: pointer; color: var(--muted);
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  #drop:hover, #drop.over { border-color: var(--rose); color: var(--rose); background: rgba(224,140,160,0.06); }
+  audio { width: 100%; margin-top: 8px; border-radius: 8px; }
+
+  .buttons { margin-top: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  button.main {
+    background: var(--grad); color: #1a1020; border: none; border-radius: 8px;
+    padding: 9px 22px; font-weight: 800; font-size: 13px; cursor: pointer;
+    box-shadow: 0 4px 18px rgba(224,140,160,0.25); transition: filter .12s, transform .08s;
+  }
+  button.main:hover { filter: brightness(1.08); }
+  button.main:active { transform: translateY(1px); }
+  button.main:disabled { filter: grayscale(0.8) brightness(0.6); cursor: default; box-shadow: none; }
+  button.stop {
+    background: rgba(255, 107, 122, 0.16); color: var(--error); border: 1px solid rgba(255, 107, 122, 0.5);
+    box-shadow: none;
+  }
+  button.stop:hover:not(:disabled) { background: rgba(255, 107, 122, 0.26); filter: none; }
+  button.stop:disabled { opacity: 0.4; filter: none; }
+  button.small { background: var(--panel2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
+  button.small:hover { border-color: var(--rose); }
+
+  #status, #propsinfo, #fileinfo { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  #propsinfo { margin-top: 6px; white-space: pre-wrap; }
+  #fileinfo { margin-top: 6px; }
+  #status.loading { color: var(--orange); }
+  #status.loading::after { content: '▌'; margin-left: 2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .ok { color: var(--ok); }
+  .bad { color: var(--error); }
+
+  #warn {
+    display: none; margin-top: 12px; padding: 10px 12px;
+    border: 1px solid rgba(255, 107, 122, 0.5); border-radius: 8px;
+    background: rgba(255, 107, 122, 0.10); color: #ffb3bc; font-size: 13px; line-height: 1.45;
+  }
+  .hint { font-size: 11px; color: var(--muted); font-weight: 400; }
+  h2 { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.12em; margin: 16px 0 6px; }
+  h2:first-child { margin-top: 0; }
+
+  details {
+    margin-top: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px;
+  }
+  details summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); user-select: none; }
+  details summary:hover { color: var(--ink); }
+  details pre {
+    margin: 8px 0 2px; padding: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    font-family: var(--mono); font-size: 12px; color: var(--ink); white-space: pre-wrap; overflow-x: auto;
+  }
+
+  /* ---------- Token chips (text prompt + generated) ---------- */
+  .chips {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; line-height: 2.1; font-family: var(--mono); font-size: 13px; min-height: 2.8em; word-break: break-word;
+  }
+  .chip { cursor: pointer; white-space: pre-wrap; border-radius: 4px; padding: 2px 2px; border-left: 1px solid #3a4152; }
+  .chip:hover, .chip.hov { background: rgba(224,140,160,0.18); }
+  .chip.gen { border-left-color: var(--orange); box-shadow: inset 0 -2px 0 var(--orange); }
+  .chip.sel { background: var(--grad); color: #1a1020; box-shadow: none; }
+  .chip.media { color: var(--rose); }
+
+  /* ---------- Timeline: spectrogram + per-layer strip, one column per audio token ---------- */
+  #tl {
+    display: none; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    overflow-x: auto; position: relative; scrollbar-width: thin;
+  }
+  #tl-inner { position: relative; padding-left: 46px; }
+  .tl-row { position: relative; height: 22px; }
+  .tl-label {
+    position: sticky; left: 0; float: left; margin-left: -46px; width: 46px; height: 100%; z-index: 3;
+    background: var(--panel2); color: var(--muted); font: 11px var(--mono);
+    display: flex; align-items: center; padding-left: 6px; border-right: 1px solid var(--line);
+  }
+  #spec-row { height: 170px; }
+  #spec { position: absolute; left: 0; top: 0; height: 100%; image-rendering: auto; }
+  #axis-row { height: 18px; border-top: 1px solid var(--line); }
+  #axis-row span { position: absolute; top: 2px; font: 10px var(--mono); color: var(--muted); border-left: 1px solid var(--line); padding-left: 3px; height: 14px; }
+  .seg { position: absolute; top: 0; height: 100%; border-left: 1px solid rgba(232,230,239,0.16); cursor: pointer; }
+  .seg:hover, .seg.hov { background: rgba(224,140,160,0.18); }
+  .seg.sel { background: rgba(185,110,230,0.28); outline: 2px solid var(--rose); outline-offset: -2px; z-index: 1; }
+  .seg.playing { box-shadow: inset 0 -4px 0 var(--orange); }
+  .cell {
+    position: absolute; top: 1px; height: 20px; cursor: pointer; overflow: hidden; white-space: pre;
+    font: 11px var(--mono); line-height: 20px; padding: 0 2px; color: var(--ink);
+    border-left: 2px solid var(--bg);
+  }
+  .cell.hov { box-shadow: inset 0 0 0 1px rgba(255,255,255,0.5); }
+  .cell.sel { box-shadow: inset 0 0 0 2px var(--rose); }
+  .cell.dense { padding: 0; color: transparent !important; }
+  #playhead {
+    position: absolute; top: 0; bottom: 0; width: 2px; background: var(--orange);
+    box-shadow: 0 0 6px rgba(243,189,60,0.6); pointer-events: none; z-index: 2; display: none;
+  }
+
+  /* ---------- Readout panel (fixed left) ---------- */
+  #lens {
+    position: fixed; left: 0; top: 0; bottom: 0; width: var(--lens-w);
+    background: var(--panel); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; font-size: 13px;
+  }
+  #lens-grip { position: absolute; top: 0; bottom: 0; right: -6px; width: 11px; cursor: col-resize; z-index: 5; touch-action: none; }
+  #lens-grip::after {
+    content: ''; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px;
+    background: linear-gradient(180deg, var(--pink), var(--rose), var(--orange));
+    opacity: 0.7; transition: opacity 0.15s, width 0.15s, left 0.15s;
+  }
+  #lens-grip:hover::after, #lens-grip.dragging::after { opacity: 1; width: 4px; left: 3px; }
+  body.lens-resizing { cursor: col-resize; user-select: none; }
+  #lens-head { flex: none; padding: 12px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 6px; align-items: center; }
+  #lens-head .ttl { flex: 1; font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+  #lens-head button.small { padding: 3px 9px; }
+  #lens-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  #lens-sel { flex: none; padding: 10px 14px 6px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  #lens-sel .tok {
+    font-family: var(--mono); font-size: 1.25em; font-weight: 700;
+    background: var(--grad); color: #1a1020; border-radius: 6px; padding: 0 8px;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  #lens-sel .meta { color: var(--muted); font-size: 0.85em; }
+  #lens-alts {
+    flex: none; display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 14px 10px;
+    border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 12px;
+  }
+  #lens-alts span { background: var(--panel2); border-radius: 4px; padding: 1px 6px; white-space: pre; }
+  #lens-alts span.cur { outline: 1px solid var(--orange); }
+  #lens-alts small, .lrow small { color: var(--sm, var(--muted)); margin-left: 4px; font-size: 0.82em; }
+  #lens-rows { flex: 1; min-height: 0; overflow: auto; padding: 4px 0; font-family: var(--mono); font-size: 12px; scrollbar-width: thin; }
+  /* fixed row height: fallback fonts for CJK/Thai/Cyrillic glyphs would otherwise grow the line box */
+  .lrow {
+    display: flex; gap: 5px; align-items: center; white-space: nowrap; width: max-content; min-width: 100%;
+    padding: 1px 14px; height: 1.6em; line-height: 1.6em; overflow-y: clip; box-sizing: content-box;
+  }
+  .lrow > span { height: 1.6em; line-height: 1.6em; overflow-y: clip; }
+  .lrow:hover { background: var(--panel2); }
+  .lrow .lay {
+    flex: none; width: 3em; color: var(--muted); position: sticky; left: 0;
+    background: var(--panel); margin-left: -14px; padding-left: 14px;
+  }
+  .lrow:hover .lay { background: var(--panel2); }
+  .lrow .lt { flex: none; white-space: pre; border-radius: 4px; padding: 0 4px; }
+  .lens-empty { padding: 16px 14px; color: var(--muted); line-height: 1.5; }
+
+  @media (max-width: 900px) {
+    body { padding: 16px 16px 46vh; }
+    #lens { top: auto; width: auto; right: 0; height: 42vh; border-right: none; border-top: 1px solid var(--line); }
+    #lens-grip { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<aside id="lens">
+  <div id="lens-grip" title="Drag to resize · double-click to reset"></div>
+  <div id="lens-head">
+    <span class="ttl" id="lens-title">J-lens · layer → top tokens</span>
+    <button class="small" id="lens-prev" title="Previous position (←)">◀</button>
+    <button class="small" id="lens-next" title="Next position (→)">▶</button>
+  </div>
+  <div id="lens-body"><div class="lens-empty">Load an audio clip and send it. Then hover a segment of the spectrogram (or any token) to read out what each layer holds at that position; click to pin it.</div></div>
+</aside>
+
+<header class="page-head">
+  <h1><span class="grad-text">J-lens</span> Audio <code>/completion</code></h1>
+  <div class="meta">hover to preview · click to pin · ← → to step · Esc unpins</div>
+</header>
+
+<div class="panel">
+  <div class="panel-title"><b class="grad-text">01</b> · Server &amp; Audio</div>
+
+  <div class="row">
+    <div style="flex:4"><label>Server base URL</label><input type="text" id="base" value="http://localhost:8080"></div>
+    <div style="flex:0 0 auto; min-width:0"><button class="small" id="reprops">Fetch /props</button></div>
+  </div>
+  <div id="propsinfo">Fetching /props…</div>
+
+  <label>Audio <span class="hint">— wav, mp3 or flac; click or drag &amp; drop</span></label>
+  <div id="drop">Drop an audio file here or click to choose</div>
+  <input type="file" id="file" accept="audio/*,.wav,.mp3,.flac" hidden>
+  <audio id="player" controls hidden></audio>
+  <div id="fileinfo"></div>
+
+  <div class="row">
+    <div><label>Template preset</label>
+      <select id="preset">
+        <option value="chatml" selected>ChatML — transcribe (MiMo)</option>
+        <option value="chatml_describe">ChatML — describe the audio</option>
+        <option value="raw">Raw (audio only)</option>
+      </select>
+    </div>
+  </div>
+
+  <label>Prompt <span class="hint">— write <code>&lt;__media__&gt;</code> where the audio goes; it's replaced with the server's real marker on send (auto-inserted if missing)</span></label>
+  <textarea id="prompt"></textarea>
+
+  <div class="row">
+    <div><label>max_tokens <span class="hint">(generated)</span></label><input type="number" id="max_tokens" value="48" min="1"></div>
+    <div><label>temperature</label><input type="number" id="temperature" value="0" step="0.1"></div>
+    <div><label>J-lens top-k</label><input type="number" id="jlens_k" value="5" min="1" max="40"></div>
+    <div style="flex:2"><label>J-lens layers <span class="hint">— e.g. <code>10,20,30-44</code>; empty = all fitted</span></label><input type="text" id="jlens_layers" placeholder="all"></div>
+    <div style="flex:0 0 auto"><label class="chk"><input type="checkbox" id="jlens_jac" checked> Jacobian <span class="hint">(off = logit lens)</span></label></div>
+  </div>
+  <div class="row">
+    <div style="flex:0 0 auto"><label class="chk" title="Hide the server's --jlens-mask attractor tokens from the readout (no effect if the server has no mask)"><input type="checkbox" id="jlens_mask" checked> Mask attractors <span class="hint">(server <code>--jlens-mask</code>)</span></label></div>
+    <div style="flex:0 0 auto"><label class="chk" title="Rescale the shown probabilities to the unmasked vocabulary"><input type="checkbox" id="jlens_renorm"> Renorm <span class="hint">(after mask)</span></label></div>
+    <div style="flex:0 0 auto"><label class="chk" title="Hide special tokens at every layer: control (bos/eos/pad, turn and media markers), reserved/unused slots, added tokens (think/tool), byte tokens"><input type="checkbox" id="jlens_special"> Mask special tokens</label></div>
+  </div>
+  <div class="row">
+    <div><label>Stop sequences <span class="hint">— comma separated</span></label><input type="text" id="stop"></div>
+    <div><label>ms per audio token <span class="hint">(empty = auto)</span></label><input type="number" id="ms_per_tok" placeholder="auto" min="1" step="1"></div>
+  </div>
+
+  <div class="buttons">
+    <button class="main" id="send">Send</button>
+    <button class="main stop" id="abort" disabled>Stop</button>
+    <span id="status"></span>
+  </div>
+  <div id="warn"></div>
+</div>
+
+<div class="panel">
+  <div class="panel-title"><b class="grad-text">02</b> · Sequence &amp; Timeline</div>
+
+  <h2>Prompt before the audio</h2>
+  <div class="chips" id="chips-pre"></div>
+
+  <h2>Audio — one column per audio token</h2>
+  <div class="row" style="align-items:center; margin-bottom:8px">
+    <div style="flex:0 0 220px"><label style="margin-top:0">Zoom <span class="hint" id="zoomval"></span></label><input type="range" id="zoom" min="3" max="160" value="48"></div>
+    <div style="flex:2"><label style="margin-top:0">Strip layers <span class="hint">— rows under the spectrogram showing each layer's top token; empty = auto</span></label><input type="text" id="strip_layers" placeholder="auto"></div>
+    <div style="flex:0 0 auto"><label class="chk" style="margin:14px 0 0"><input type="checkbox" id="playclick" checked> play segment on click</label></div>
+    <div style="flex:0 0 auto"><label class="chk" style="margin:14px 0 0"><input type="checkbox" id="follow" checked> follow playback</label></div>
+  </div>
+  <div id="tl">
+    <div id="tl-inner">
+      <div class="tl-row" id="spec-row"><span class="tl-label">mel</span><canvas id="spec"></canvas><div id="segs"></div></div>
+      <div id="strip"></div>
+      <div class="tl-row" id="axis-row"><span class="tl-label">sec</span></div>
+      <div id="playhead"></div>
+    </div>
+  </div>
+
+  <h2>Prompt after the audio</h2>
+  <div class="chips" id="chips-post"></div>
+
+  <h2>Generated</h2>
+  <div class="chips" id="chips-gen"></div>
+</div>
+
+<details><summary>Last request JSON (audio truncated, real marker shown)</summary><pre id="reqjson"></pre></details>
+<details><summary>Last raw response <span class="hint">(lens readouts summarised)</span></summary><pre id="rawresp"></pre></details>
+
+<script>
+const PLACEHOLDER = "<__media__>";
+const LABEL_W = 46;            // sticky row-label gutter of the timeline
+const SPEC_SR = 24000;         // decode rate for the spectrogram (MiMo's own rate)
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const vis = s => String(s).replaceAll(" ", "␣").replaceAll("\t", "⇥").replaceAll("\n", "↵")
+  .replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, "·"); // keep one readout row on one line
+
+// pink (p=0) → orange (p=1), alpha grows with p
+function tint(p) {
+  p = Math.max(0, Math.min(1, p));
+  const h = (285 + 117 * p) % 360;
+  return `background:hsla(${h.toFixed(0)},85%,${(66 - 4 * p).toFixed(0)}%,${(0.12 + 0.83 * p).toFixed(2)});` +
+         (p > 0.55 ? "color:#1a1020;--sm:rgba(26,16,32,0.7);" : "");
+}
+
+let serverMarker = null, modelName = "";
+let audio = null;              // { file, b64, duration, pcm, spec: {canvas, frames} }
+// Every position of the last request, in sequence order:
+// { kind: "text" | "audio" | "gen", pos, content, layers, probs, a (audio index), nodata }
+let items = [];
+let nAudio = 0, secPerTok = 0;
+let pinned = -1, hovered = -1, playing = -1;
+
+// ---------------- presets ----------------
+const presets = {
+  chatml:          { prompt: `<|im_start|>user\n${PLACEHOLDER}\nTranscribe this audio.<|im_end|>\n<|im_start|>assistant\n`, stop: "<|im_end|>" },
+  chatml_describe: { prompt: `<|im_start|>user\n${PLACEHOLDER}\nDescribe what you hear.<|im_end|>\n<|im_start|>assistant\n`, stop: "<|im_end|>" },
+  raw:             { prompt: `${PLACEHOLDER}`, stop: "" }
+};
+function applyPreset() { const p = presets[$("preset").value]; $("prompt").value = p.prompt; $("stop").value = p.stop; }
+$("preset").onchange = applyPreset;
+applyPreset();
+
+// ---------------- /props ----------------
+const base = () => $("base").value.replace(/\/+$/, "");
+// When served by llama-server (--path), default to the same origin.
+if (/^https?:$/.test(location.protocol)) $("base").value = location.origin;
+
+async function fetchProps() {
+  const info = $("propsinfo");
+  info.textContent = "Fetching /props…";
+  try {
+    const r = await fetch(base() + "/props");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const p = await r.json();
+    serverMarker = p.media_marker || PLACEHOLDER;
+    const hasAudio = p.modalities?.audio;
+    modelName = (p.model_path || "").split("/").pop();
+    info.innerHTML =
+      `model: ${esc(modelName || "?")}\n` +
+      `audio: <span class="${hasAudio ? "ok" : "bad"}">${hasAudio ?? "unknown"}</span>   ` +
+      `media_marker: ${esc(serverMarker.length > 40 ? serverMarker.slice(0, 40) + "…" : serverMarker)}` +
+      (p.media_marker ? "" : " (not in /props, using default)");
+  } catch (e) {
+    serverMarker = null;
+    info.innerHTML = `<span class="bad">Could not fetch /props: ${esc(e.message)}</span> — will retry on send.`;
+  }
+}
+$("reprops").onclick = fetchProps;
+$("base").onchange = fetchProps;
+fetchProps();
+
+// ---------------- audio loading + spectrogram ----------------
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const a = i + k, b = a + len / 2;
+        const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+      }
+    }
+  }
+}
+
+// Log-mel spectrogram drawn at native resolution (one pixel per frame and mel bin)
+// into an offscreen canvas; the timeline scales it to the current zoom.
+function melSpectrogram(pcm, sr) {
+  const N = 1024, HOP = 240, MEL = 96, FMAX = Math.min(8000, sr / 2);
+  const frames = Math.max(1, Math.ceil(pcm.length / HOP));
+  const win = new Float32Array(N);
+  for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N);
+  const hz2mel = f => 2595 * Math.log10(1 + f / 700), mel2hz = m => 700 * (10 ** (m / 2595) - 1);
+  const edges = Array.from({ length: MEL + 2 }, (_, i) => mel2hz(hz2mel(FMAX) * i / (MEL + 1)) * N / sr);
+  const out = new Float32Array(frames * MEL);
+  const re = new Float32Array(N), im = new Float32Array(N), pow = new Float32Array(N / 2 + 1);
+  let peak = -Infinity;
+  for (let t = 0; t < frames; t++) {
+    const c = t * HOP - N / 2; // frame centred on its hop
+    for (let i = 0; i < N; i++) { const k = c + i; re[i] = k >= 0 && k < pcm.length ? pcm[k] * win[i] : 0; im[i] = 0; }
+    fft(re, im);
+    for (let i = 0; i <= N / 2; i++) pow[i] = re[i] * re[i] + im[i] * im[i];
+    for (let m = 0; m < MEL; m++) {
+      const lo = edges[m], mid = edges[m + 1], hi = edges[m + 2];
+      let s = 0;
+      for (let b = Math.max(0, Math.floor(lo)); b <= Math.min(N / 2, Math.ceil(hi)); b++) {
+        const w = b <= mid ? (b - lo) / (mid - lo) : (hi - b) / (hi - mid);
+        if (w > 0) s += w * pow[b];
+      }
+      const db = 10 * Math.log10(s + 1e-10);
+      out[t * MEL + m] = db;
+      if (db > peak) peak = db;
+    }
+  }
+  // sequential ramp matching the theme: quiet = --bg, mid = --pink/--rose, loud = --orange/light
+  const stops = [[13, 16, 22], [62, 36, 100], [185, 110, 230], [224, 140, 160], [243, 189, 60], [255, 244, 214]];
+  const cv = document.createElement("canvas");
+  cv.width = frames; cv.height = MEL;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(frames, MEL);
+  const RANGE = 70;
+  for (let t = 0; t < frames; t++) for (let m = 0; m < MEL; m++) {
+    const v = Math.max(0, Math.min(1, (out[t * MEL + m] - (peak - RANGE)) / RANGE)) * (stops.length - 1);
+    const i0 = Math.min(stops.length - 2, Math.floor(v)), f = v - i0;
+    const o = ((MEL - 1 - m) * frames + t) * 4;
+    for (let c = 0; c < 3; c++) img.data[o + c] = stops[i0][c] + (stops[i0 + 1][c] - stops[i0][c]) * f;
+    img.data[o + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return { canvas: cv, frames, secPerFrame: HOP / sr };
+}
+
+async function loadAudio(file) {
+  if (!file) return;
+  $("fileinfo").textContent = "Decoding…";
+  try {
+    const buf = await file.arrayBuffer();
+    // base64 of the file as-is: the server decodes and resamples it itself
+    let bin = ""; const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    const b64 = btoa(bin);
+    const decoded = await new OfflineAudioContext(1, 1, SPEC_SR).decodeAudioData(buf.slice(0));
+    const pcm = new Float32Array(decoded.length);
+    for (let c = 0; c < decoded.numberOfChannels; c++) {
+      const ch = decoded.getChannelData(c);
+      for (let i = 0; i < pcm.length; i++) pcm[i] += ch[i] / decoded.numberOfChannels;
+    }
+    if (audio?.url) URL.revokeObjectURL(audio.url);
+    audio = { file, b64, duration: decoded.duration, spec: melSpectrogram(pcm, SPEC_SR), url: URL.createObjectURL(file) };
+    $("player").src = audio.url; $("player").hidden = false;
+    $("fileinfo").textContent = `${file.name} · ${audio.duration.toFixed(2)} s · ${Math.round(b64.length / 1024)} KB b64`;
+    items = []; nAudio = 0; pinned = hovered = -1;
+    fitZoom();
+    renderAll();
+  } catch (e) {
+    audio = null;
+    $("fileinfo").innerHTML = `<span class="bad">Could not decode ${esc(file.name)}: ${esc(e.message)}</span>`;
+  }
+}
+
+const drop = $("drop");
+drop.onclick = () => $("file").click();
+$("file").onchange = e => { loadAudio(e.target.files[0]); e.target.value = ""; };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); loadAudio(e.dataTransfer.files[0]); };
+
+// ---------------- prompt building ----------------
+function buildPrompt(marker) {
+  let text = $("prompt").value.split(PLACEHOLDER).join(marker);
+  const count = text.split(marker).length - 1;
+  if (count === 0) text = marker + "\n" + text;
+  else if (count > 1) throw new Error(`Prompt has ${count} media markers; this page sends one audio clip.`);
+  return text;
+}
+
+// ---------------- response -> items ----------------
+// The lens rows of the prompt are keyed by position. Audio embeddings come back
+// with media: "audio" and no token; a server without media readout leaves those
+// positions out altogether, which shows up as a gap and is reported as such.
+function buildItems(res) {
+  const rows = [...(res.jlens_prompt_probabilities ?? [])].sort((a, b) => a.pos - b.pos);
+  const byPos = new Map(rows.map(r => [r.pos, r]));
+  const nPrompt = res.tokens_evaluated ?? (rows.length ? rows.at(-1).pos + 1 : 0);
+  const out = []; let a = 0, missing = 0;
+  for (let pos = 0; pos < nPrompt; pos++) {
+    const r = byPos.get(pos);
+    if (r && !r.media) out.push({ kind: "text", pos, content: r.content, layers: r.layers ?? [] });
+    else { out.push({ kind: "audio", pos, a: a++, content: "", layers: r?.layers ?? [], nodata: !r }); if (!r) missing++; }
+  }
+  const cp = res.completion_probabilities ?? [], jp = res.jlens_probabilities ?? [];
+  for (let i = 0; i < Math.max(cp.length, jp.length); i++) {
+    out.push({ kind: "gen", pos: nPrompt + i, content: cp[i]?.content ?? jp[i]?.content ?? "", probs: cp[i]?.probs ?? [], layers: jp[i]?.layers ?? [] });
+  }
+  return { out, nAudio: a, missing, rows: rows.length };
+}
+
+// Seconds covered by one audio token. MiMo's tokenizer emits one token per 160 ms
+// (10 ms mel hop, x2 conv, x2 downsample, groups of 4 frames); for anything else
+// the clip is split evenly over the tokens.
+function resolveSecPerTok() {
+  const manual = parseFloat($("ms_per_tok").value);
+  if (manual > 0) return manual / 1000;
+  if (/mimo/i.test(modelName)) return 0.16;
+  return audio && nAudio ? audio.duration / nAudio : 0.16;
+}
+const tokTime = a => [a * secPerTok, (a + 1) * secPerTok];
+
+// ---------------- rendering ----------------
+// Default zoom: stretch a short clip across the page, never below 40 px a token.
+function fitZoom() {
+  if (!audio) return;
+  const spt = resolveSecPerTok(), n = nAudio || Math.ceil(audio.duration / spt);
+  const room = $("drop").clientWidth - LABEL_W - 2;
+  $("zoom").value = Math.max(40, Math.min(160, Math.floor(room / Math.max(1, n))));
+}
+
+function pxPerSec() { return +$("zoom").value / (secPerTok || 0.16); }
+
+function stripLayers() {
+  const avail = [...new Set(items.filter(it => it.kind === "audio").flatMap(it => it.layers.map(l => l.layer)))].sort((x, y) => x - y);
+  const want = $("strip_layers").value.trim();
+  if (want) {
+    const set = new Set();
+    for (const part of want.split(",")) {
+      const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+      if (m) for (let l = +m[1]; l <= +(m[2] ?? m[1]); l++) set.add(l);
+    }
+    return avail.filter(l => set.has(l));
+  }
+  const n = Math.min(8, avail.length);
+  return [...new Set(Array.from({ length: n }, (_, i) => avail[Math.round(i * (avail.length - 1) / Math.max(1, n - 1))]))];
+}
+
+function chip(it, idx) {
+  const cls = "chip" + (it.kind === "gen" ? " gen" : "");
+  return `<span class="${cls}" data-i="${idx}">${esc(it.content === "" ? "∅" : it.content)}</span>`;
+}
+
+function renderAll() {
+  secPerTok = resolveSecPerTok();
+  const firstA = items.findIndex(it => it.kind === "audio"), lastA = items.findLastIndex(it => it.kind === "audio");
+  const pre = [], post = [], gen = [];
+  items.forEach((it, i) => {
+    if (it.kind === "gen") gen.push(chip(it, i));
+    else if (it.kind === "text") (firstA < 0 || i < firstA ? pre : post).push(chip(it, i));
+  });
+  $("chips-pre").innerHTML = pre.join(""); $("chips-post").innerHTML = post.join(""); $("chips-gen").innerHTML = gen.join("");
+  renderTimeline();
+  markState();
+  renderLens();
+}
+
+function renderTimeline() {
+  const tl = $("tl");
+  if (!audio) { tl.style.display = "none"; return; }
+  tl.style.display = "block";
+  const pps = pxPerSec();
+  const span = Math.max(audio.duration, nAudio * secPerTok);
+  const W = Math.max(1, Math.round(span * pps));
+  $("zoomval").textContent = `${$("zoom").value} px / token`;
+  $("tl-inner").style.width = (W + LABEL_W) + "px";
+
+  // spectrogram: the clip occupies [0, duration); anything past it is token padding
+  const cv = $("spec"), specW = Math.round(audio.duration * pps);
+  cv.width = Math.min(specW, 16000); cv.height = 170;
+  cv.style.width = specW + "px";
+  const ctx = cv.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(audio.spec.canvas, 0, 0, audio.duration / audio.spec.secPerFrame, audio.spec.canvas.height, 0, 0, cv.width, cv.height);
+
+  // one hit target per audio token over the spectrogram
+  const audioItems = items.map((it, i) => [it, i]).filter(([it]) => it.kind === "audio");
+  $("segs").innerHTML = audioItems.map(([it, i]) => {
+    const [t0, t1] = tokTime(it.a);
+    return `<div class="seg" data-i="${i}" style="left:${t0 * pps}px;width:${(t1 - t0) * pps}px"></div>`;
+  }).join("");
+
+  // per-layer strip, deepest layer on top: each cell is that layer's top token
+  const cw = secPerTok * pps;
+  $("strip").innerHTML = stripLayers().reverse().map(layer => `<div class="tl-row"><span class="tl-label">L${layer}</span>` +
+    audioItems.map(([it, i]) => {
+      const top = it.layers.find(l => l.layer === layer)?.probs?.[0];
+      if (!top) return "";
+      return `<div class="cell${cw < 16 ? " dense" : ""}" data-i="${i}" style="left:${it.a * cw}px;width:${cw}px;${tint(top.prob)}">${esc(vis(top.tok_str))}</div>`;
+    }).join("") + `</div>`).join("");
+
+  // time axis
+  const step = [0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60].find(s => s * pps >= 60) ?? 120;
+  let ax = `<span class="tl-label">sec</span>`;
+  for (let t = 0; t <= span + 1e-6; t += step) ax += `<span style="left:${t * pps}px">${+t.toFixed(1)}</span>`;
+  $("axis-row").innerHTML = ax;
+}
+
+// Reflect pinned / hovered / playing on every element that stands for an item.
+function markState() {
+  document.querySelectorAll(".sel, .hov, .playing").forEach(e => e.classList.remove("sel", "hov", "playing"));
+  const mark = (i, cls) => { if (i >= 0) document.querySelectorAll(`[data-i="${i}"]`).forEach(e => e.classList.add(cls)); };
+  mark(pinned, "sel"); mark(hovered, "hov");
+  if (playing >= 0) document.querySelectorAll(`.seg[data-i="${playing}"]`).forEach(e => e.classList.add("playing"));
+}
+
+// What the panel shows: the hovered item, else the pinned one, else (with
+// "follow playback") the token under the playhead.
+function shownIndex() {
+  if (hovered >= 0) return hovered;
+  if (pinned >= 0) return pinned;
+  return $("follow").checked ? playing : -1;
+}
+
+let lensShown = -2;
+function renderLens(force) {
+  const idx = shownIndex();
+  if (idx === lensShown && !force) return;
+  lensShown = idx;
+  const body = $("lens-body"), it = items[idx];
+  $("lens-title").textContent = `J-lens${$("jlens_jac").checked ? "" : " (logit lens)"} · layer → top tokens`;
+  if (!it) {
+    body.innerHTML = `<div class="lens-empty">${items.length
+      ? "Hover a segment of the spectrogram (or any token) to read out what each layer holds at that position. Click to pin it; ← → step through positions."
+      : "Load an audio clip and send it. Then hover a segment of the spectrogram (or any token) to read out what each layer holds at that position; click to pin it."}</div>`;
+    return;
+  }
+  let head, meta;
+  if (it.kind === "audio") {
+    const [t0, t1] = tokTime(it.a);
+    head = `♪ ${t0.toFixed(2)}–${t1.toFixed(2)} s`;
+    meta = `audio token ${it.a + 1} / ${nAudio} · pos ${it.pos}`;
+  } else {
+    head = vis(it.content === "" ? "∅" : it.content);
+    const chosen = it.probs?.find(p => p.tok_str === it.content);
+    meta = `${it.kind === "gen" ? "generated" : "prompt"} · pos ${it.pos}${chosen ? ` · p=${(chosen.prob * 100).toFixed(2)}%` : ""}`;
+  }
+  let h = `<div id="lens-sel"><span class="tok">${esc(head)}</span><span class="meta">${esc(meta)}${idx === pinned ? " · pinned" : ""}</span></div>`;
+  if (it.probs?.length) {
+    h += `<div id="lens-alts">` + it.probs.map(p => `<span class="${p.tok_str === it.content ? "cur" : ""}">${esc(vis(p.tok_str))}<small>${(p.prob * 100).toFixed(1)}%</small></span>`).join("") + `</div>`;
+  }
+  h += `<div id="lens-rows">` + (it.layers.length
+    ? [...it.layers].reverse().map(l => `<div class="lrow"><span class="lay">L${l.layer}</span>` +
+        (l.probs ?? []).map(p => `<span class="lt" style="${tint(p.prob)}">${esc(vis(p.tok_str))}<small>${(p.prob * 100).toFixed(1)}%</small></span>`).join("") + `</div>`).join("")
+    : `<div class="lens-empty">${it.nodata
+        ? "The server sent no readout for this audio position. It needs a llama-server build that reads the lens out at media chunks (see the warning above the timeline)."
+        : "No J-lens readout came back for this position."}</div>`) + `</div>`;
+  body.innerHTML = h;
+}
+
+// ---------------- interaction ----------------
+const itemOf = e => { const el = e.target.closest?.("[data-i]"); return el ? +el.dataset.i : -1; };
+
+document.addEventListener("mouseover", e => {
+  const i = itemOf(e);
+  if (i === hovered) return;
+  hovered = i; markState(); renderLens();
+});
+
+let segEnd = null; // stop playback here when a single segment was clicked
+function playItem(it) {
+  const pl = $("player");
+  if (!audio || it.kind !== "audio") return;
+  const [t0, t1] = tokTime(it.a);
+  pl.currentTime = Math.min(t0, Math.max(0, audio.duration - 0.01));
+  if ($("playclick").checked) { segEnd = Math.min(t1, audio.duration); pl.play().catch(() => {}); }
+}
+
+function pin(i, { play = true, scroll = false } = {}) {
+  if (i < 0 || i >= items.length) return;
+  pinned = i;
+  markState(); renderLens(true);
+  const it = items[i];
+  if (scroll) document.querySelector(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (play) playItem(it);
+}
+
+document.addEventListener("click", e => {
+  const i = itemOf(e);
+  if (i < 0) return;
+  if (i === pinned) { pinned = -1; markState(); renderLens(true); return; }
+  pin(i);
+});
+// drag the right edge to resize the lens panel; the width is remembered per browser
+const LENS_W_KEY = "jlens_audio.lensW";
+const setLensW = px => document.documentElement.style.setProperty("--lens-w",
+  `${Math.round(Math.min(Math.max(px, 240), window.innerWidth - 240))}px`);
+try { const w = +localStorage.getItem(LENS_W_KEY); if (w) setLensW(w); } catch {}
+$("lens-grip").addEventListener("pointerdown", e => {
+  if (e.button !== 0) return;
+  const grip = e.currentTarget, x0 = e.clientX, w0 = $("lens").getBoundingClientRect().width;
+  grip.setPointerCapture(e.pointerId);
+  grip.classList.add("dragging"); document.body.classList.add("lens-resizing");
+  const move = ev => setLensW(w0 + ev.clientX - x0);
+  const up = () => {
+    grip.classList.remove("dragging"); document.body.classList.remove("lens-resizing");
+    grip.removeEventListener("pointermove", move);
+    try { localStorage.setItem(LENS_W_KEY, $("lens").getBoundingClientRect().width); } catch {}
+  };
+  grip.addEventListener("pointermove", move);
+  grip.addEventListener("pointerup", up, { once: true });
+  grip.addEventListener("pointercancel", up, { once: true });
+  e.preventDefault();
+});
+$("lens-grip").addEventListener("dblclick", () => {
+  document.documentElement.style.removeProperty("--lens-w");
+  try { localStorage.removeItem(LENS_W_KEY); } catch {}
+});
+$("lens-prev").onclick = () => pin((pinned < 0 ? items.length : pinned) - 1, { scroll: true });
+$("lens-next").onclick = () => pin(pinned + 1, { scroll: true });
+document.addEventListener("keydown", e => {
+  if (!items.length || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+  if (e.key === "ArrowLeft")  { pin((pinned < 0 ? items.length : pinned) - 1, { scroll: true }); e.preventDefault(); }
+  if (e.key === "ArrowRight") { pin(pinned + 1, { scroll: true }); e.preventDefault(); }
+  if (e.key === "Escape")     { pinned = -1; markState(); renderLens(true); }
+});
+
+// playhead + the token under it
+function tick() {
+  const pl = $("player"), ph = $("playhead");
+  if (audio && secPerTok) {
+    const t = pl.currentTime;
+    if (segEnd != null && (t >= segEnd || pl.paused)) { if (!pl.paused) pl.pause(); segEnd = null; }
+    ph.style.display = "block";
+    ph.style.left = (LABEL_W + t * pxPerSec()) + "px";
+    const a = Math.min(nAudio - 1, Math.floor(t / secPerTok));
+    const now = !pl.paused && nAudio ? items.findIndex(it => it.kind === "audio" && it.a === a) : -1;
+    if (now !== playing) {
+      playing = now; markState(); renderLens();
+      if (now >= 0 && $("follow").checked && segEnd == null) {
+        const tl = $("tl"), x = LABEL_W + t * pxPerSec();
+        if (x < tl.scrollLeft + LABEL_W || x > tl.scrollLeft + tl.clientWidth - 40) tl.scrollLeft = x - LABEL_W - 20;
+      }
+    }
+  } else ph.style.display = "none";
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+$("zoom").oninput = () => { renderTimeline(); markState(); };
+$("strip_layers").onchange = () => { renderTimeline(); markState(); };
+$("ms_per_tok").onchange = renderAll;
+
+// ---------------- send ----------------
+let controller = null;
+
+$("send").onclick = async () => {
+  $("rawresp").textContent = ""; $("status").textContent = ""; $("status").className = ""; $("warn").style.display = "none";
+  if (!audio) { $("status").innerHTML = `<span class="bad">Load an audio file first.</span>`; return; }
+  if (!serverMarker) await fetchProps();
+  const marker = serverMarker || PLACEHOLDER;
+
+  let text;
+  try { text = buildPrompt(marker); }
+  catch (e) { $("status").innerHTML = `<span class="bad">${esc(e.message)}</span>`; return; }
+
+  const stop = $("stop").value.split(",").map(s => s.trim()).filter(Boolean);
+  const body = {
+    prompt: { prompt_string: text, multimodal_data: [audio.b64] },
+    n_predict: parseInt($("max_tokens").value) || 48,
+    temperature: parseFloat($("temperature").value) || 0,
+    n_probs: 10,
+    jlens_n_probs: parseInt($("jlens_k").value) || 5,
+    jlens_use_jacobian: $("jlens_jac").checked,
+    jlens_mask: $("jlens_mask").checked,
+    jlens_mask_renorm: $("jlens_renorm").checked,
+    jlens_mask_special: $("jlens_special").checked,
+    jlens_prompt: true,      // read the lens out at every prompt position, audio included
+    cache_prompt: false,     // cached positions are not decoded again, so they get no readout
+    stream: false
+  };
+  const layers = $("jlens_layers").value.trim();
+  if (layers) body.jlens_layers = layers;
+  if (stop.length) body.stop = stop;
+
+  $("reqjson").textContent = JSON.stringify(body, (k, v) =>
+    k === "multimodal_data" ? v.map(s => s.slice(0, 40) + `...(${s.length} chars)`) : v, 2);
+
+  controller = new AbortController();
+  $("send").disabled = true; $("abort").disabled = false;
+  $("status").className = "loading";
+  $("status").textContent = "Encoding audio, reading out the lens…";
+  const t0 = performance.now();
+
+  try {
+    const res = await fetch(base() + "/completion", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (!res.ok) { const t = await res.text(); $("rawresp").textContent = t; throw new Error(`HTTP ${res.status}: ${t}`); }
+    const final = await res.json();
+    $("rawresp").textContent = JSON.stringify(final, (k, v) =>
+      (k === "jlens_prompt_probabilities" || k === "jlens_probabilities" || k === "completion_probabilities") && Array.isArray(v)
+        ? `[${v.length} entries]` : v, 2);
+
+    const built = buildItems(final);
+    items = built.out; nAudio = built.nAudio; pinned = hovered = -1;
+    fitZoom();
+    renderAll();
+
+    if (!built.rows) {
+      $("warn").style.display = "block";
+      $("warn").textContent = "The server returned no jlens_prompt_probabilities at all. Is it running with --jlens?";
+    } else if (built.missing) {
+      $("warn").style.display = "block";
+      $("warn").textContent = `The server returned no lens readout for ${built.missing} of the ${nAudio} audio positions. ` +
+        `Media chunks are read out only by a llama-server build that includes the media readout — rebuild and restart the server. ` +
+        `The text and generated tokens below still work.`;
+    }
+
+    let msg = `Done in ${((performance.now() - t0) / 1000).toFixed(1)}s · prompt ${final.tokens_evaluated ?? "?"} tok (${nAudio} audio, ` +
+      `${(secPerTok * 1000).toFixed(0)} ms each) · generated ${final.tokens_predicted ?? "?"} tok`;
+    if (final.stop_type === "limit" || final.stopped_limit) msg += " · hit max_tokens";
+    $("status").className = "";
+    $("status").textContent = msg;
+  } catch (e) {
+    $("status").className = "";
+    $("status").innerHTML = e.name === "AbortError" ? "Aborted." : `<span class="bad">Error: ${esc(e.message)}</span>`;
+  } finally {
+    $("send").disabled = false; $("abort").disabled = true; controller = null;
+  }
+};
+
+$("abort").onclick = () => controller && controller.abort();
+</script>
+</body>
+</html>

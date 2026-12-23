@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JLens Token Viewer</title>
+<style>
+  :root {
+    --bg:     #0d1016;
+    --panel:  #151922;
+    --panel2: #1c212c;
+    --line:   #2a3040;
+    --ink:    #e8e6ef;
+    --muted:  #8a8fa3;
+    --pink:   #b96ee6;
+    --rose:   #e08ca0;
+    --orange: #f3bd3c;
+    --grad:   linear-gradient(135deg, var(--pink) 0%, var(--rose) 50%, var(--orange) 100%);
+    --error:  #ff6b7a;
+    --mono: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    --sans: 'Inter', system-ui, 'Helvetica Neue', Arial, sans-serif;
+    --lens-w: clamp(320px, 32vw, 620px);
+  }
+  * { box-sizing: border-box; }
+  ::selection { background: var(--rose); color: #120d18; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    background-image: radial-gradient(ellipse 60% 40% at 100% 0%, rgba(185,110,230,0.10), transparent 70%),
+                      radial-gradient(ellipse 50% 40% at 60% 100%, rgba(243,189,60,0.06), transparent 70%);
+    background-attachment: fixed;
+    color: var(--ink);
+    margin: 0;
+    padding: 18px 20px 24px calc(var(--lens-w) + 20px);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .grad-text { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+
+  /* ---------- Header ---------- */
+  .page-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+  .page-head h1 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
+  .page-head .meta { font-size: 11px; color: var(--muted); }
+
+  /* ---------- Panels ---------- */
+  .panel {
+    position: relative;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px 16px;
+    margin-bottom: 14px;
+  }
+  .panel::before {   /* gradient hairline on top edge */
+    content: ''; position: absolute; left: 12px; right: 12px; top: -1px; height: 2px;
+    background: var(--grad); border-radius: 2px; opacity: 0.8;
+  }
+  .panel-title { font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  .panel-title b { font-weight: 800; }
+
+  /* ---------- Form ---------- */
+  label { display: block; margin: 10px 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  input[type=text], input[type=number], textarea {
+    width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    color: var(--ink); padding: 7px 10px; font-family: var(--mono); font-size: 13px;
+  }
+  input::placeholder, textarea::placeholder { color: #565c6e; }
+  input:focus, textarea:focus { outline: none; border-color: var(--rose); box-shadow: 0 0 0 3px rgba(224,140,160,0.18); }
+  textarea { resize: vertical; min-height: 64px; }
+  .row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+  .row > div { flex: 1; min-width: 100px; }
+  .chk { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; color: var(--ink); font-weight: 500; cursor: pointer; }
+  .chk input { accent-color: var(--rose); }
+
+  button.main {
+    background: var(--grad); color: #1a1020; border: none; border-radius: 8px;
+    padding: 9px 22px; font-weight: 800; font-size: 13px; cursor: pointer;
+    box-shadow: 0 4px 18px rgba(224,140,160,0.25); transition: filter .12s, transform .08s;
+  }
+  button.main:hover { filter: brightness(1.08); }
+  button.main:active { transform: translateY(1px); }
+  button.main:disabled { filter: grayscale(0.8) brightness(0.6); cursor: default; }
+  button.small { background: var(--panel2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; font-size: 12px; }
+  button.small:hover { border-color: var(--rose); }
+  .hint { font-size: 11px; color: var(--muted); font-weight: 400; }
+  .buttons { margin-top: 12px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+
+  .status { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .status.error { color: var(--error); }
+  .status.loading { color: var(--orange); }
+  .status.loading::after { content: '▌'; margin-left: 2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* ---------- Token chips ---------- */
+  .chips { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; line-height: 2.1; font-family: var(--mono); font-size: 13px; min-height: 2.8em; word-break: break-word; }
+  .chip { cursor: pointer; white-space: pre-wrap; border-radius: 4px; padding: 2px 2px; border-left: 1px solid #3a4152; }
+  .chip:hover, .chip.hov { background: rgba(224,140,160,0.18); }
+  .chip.gen { border-left-color: var(--orange); box-shadow: inset 0 -2px 0 var(--orange); }
+  .chip.sel { background: var(--grad); color: #1a1020; box-shadow: none; }
+  .sep { color: var(--muted); padding: 0 4px; }
+  .legend { font-size: 11px; color: var(--muted); margin-top: 8px; }
+  .legend .g { color: var(--orange); font-weight: 800; }
+
+  /* ---------- Layer map: rows = layers, columns = tokens ---------- */
+  .map-wrap { overflow: auto; max-height: 60vh; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); scrollbar-width: thin; }
+  table.map { border-collapse: separate; border-spacing: 0; font-family: var(--mono); font-size: 11px; }
+  table.map th, table.map td { padding: 0; height: 22px; white-space: pre; border-left: 2px solid var(--bg); border-bottom: 1px solid var(--bg); }
+  table.map thead th { position: sticky; top: 0; z-index: 2; background: var(--panel2); color: var(--ink); font-weight: 600; padding: 2px 4px; text-align: left; cursor: pointer; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+  table.map thead th.gen { box-shadow: inset 0 -2px 0 var(--orange); }
+  table.map .lay { position: sticky; left: 0; z-index: 1; background: var(--panel2); color: var(--muted); padding: 0 8px; text-align: right; border-left: none; }
+  table.map thead .lay { z-index: 3; }
+  table.map td.cell { cursor: pointer; padding: 0 4px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+  table.map td.cell.hit { box-shadow: inset 0 -2px 0 #5ee6b0; }
+  table.map .hov { outline: 1px solid rgba(255,255,255,0.45); outline-offset: -1px; }
+  table.map .sel { outline: 2px solid var(--rose); outline-offset: -2px; }
+  table.map thead th.sel { background: var(--grad); color: #1a1020; outline: none; }
+
+  /* ---------- Lens panel (fixed left) ---------- */
+  #lens {
+    position: fixed; left: 0; top: 0; bottom: 0; width: var(--lens-w);
+    background: var(--panel); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; font-size: 13px;
+  }
+  #lens-grip { position: absolute; top: 0; bottom: 0; right: -6px; width: 11px; cursor: col-resize; z-index: 5; touch-action: none; }
+  #lens-grip::after { content: ''; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px; background: linear-gradient(180deg, var(--pink), var(--rose), var(--orange)); opacity: 0.7; transition: opacity 0.15s, width 0.15s, left 0.15s; }
+  #lens-grip:hover::after, #lens-grip.dragging::after { opacity: 1; width: 4px; left: 3px; }
+  body.lens-resizing { cursor: col-resize; user-select: none; }
+  #lens-head { flex: none; padding: 12px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 6px; align-items: center; }
+  #lens-head .ttl { flex: 1; font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+  #lens-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  #lens-sel { flex: none; padding: 10px 14px 6px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  #lens-sel .tok { font-family: var(--mono); font-size: 1.3em; font-weight: 700; background: var(--grad); color: #1a1020; border-radius: 6px; padding: 0 8px; white-space: pre-wrap; word-break: break-all; }
+  #lens-sel .meta { color: var(--muted); font-size: 0.85em; }
+  #lens-alts { flex: none; display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 14px 10px; border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 12px; }
+  #lens-alts .cap { width: 100%; font-family: var(--sans); font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.1em; }
+  #lens-alts span.a { background: var(--panel2); border-radius: 4px; padding: 1px 6px; white-space: pre; }
+  #lens-alts span.a.cur { outline: 1px solid var(--orange); }
+  #lens-alts small, .lrow small { color: var(--sm, var(--muted)); margin-left: 4px; font-size: 0.82em; }
+  #lens-rows { flex: 1; min-height: 0; overflow: auto; padding: 4px 0; font-family: var(--mono); font-size: 12px; scrollbar-width: thin; }
+  /* fixed row height: fallback fonts for CJK/Thai/Cyrillic glyphs would otherwise grow the line box */
+  .lrow { display: flex; gap: 5px; align-items: center; white-space: nowrap; width: max-content; min-width: 100%; padding: 1px 14px; height: 1.6em; line-height: 1.6em; overflow-y: clip; box-sizing: content-box; }
+  .lrow > span { height: 1.6em; line-height: 1.6em; overflow-y: clip; }
+  .lrow:hover { background: var(--panel2); }
+  .lrow .lay { flex: none; width: 3em; color: var(--muted); position: sticky; left: 0; background: var(--panel); margin-left: -14px; padding-left: 14px; }
+  .lrow:hover .lay { background: var(--panel2); }
+  .lrow .lt { flex: none; white-space: pre; border-radius: 4px; padding: 0 4px; }
+  .lrow .lt.hit { box-shadow: inset 0 -2px 0 #5ee6b0; }
+  .lens-empty { padding: 16px 14px; color: var(--muted); line-height: 1.5; }
+
+  @media (max-width: 900px) {
+    body { padding: 16px 16px 46vh; }
+    #lens { top: auto; width: auto; right: 0; height: 42vh; border-right: none; border-top: 1px solid var(--line); }
+    #lens-grip { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<aside id="lens">
+  <div id="lens-grip" title="Drag to resize · double-click to reset"></div>
+  <div id="lens-head">
+    <span class="ttl" id="lens-title">03 · Layer inspector</span>
+    <button class="small" id="lens-prev" title="Previous token (←)">◀</button>
+    <button class="small" id="lens-next" title="Next token (→)">▶</button>
+  </div>
+  <div id="lens-body"><div class="lens-empty">Send a request, then hover any token (or any cell of the layer map) to read out every layer here. Click to pin; ← → step through tokens; Esc unpins.</div></div>
+</aside>
+
+<header class="page-head">
+  <h1><span class="grad-text">JLens</span> Token Viewer</h1>
+  <div class="meta">hover to preview · click to pin · ← → to step</div>
+</header>
+
+<div class="panel">
+  <div class="panel-title"><b class="grad-text">01</b> · Request</div>
+  <div class="row">
+    <div style="flex:3"><label>Endpoint URL</label><input type="text" id="endpoint" value="http://localhost:8080/completion"></div>
+    <div style="flex:2"><label>Model (optional)</label><input type="text" id="model" value="" placeholder="server default"></div>
+  </div>
+  <label>Prompt</label>
+  <textarea id="prompt" rows="2">I'm a roach, I see a van with my name on it. Yay!</textarea>
+  <div class="row">
+    <div style="flex:2"><label>jlens_layers <span class="hint">e.g. 15,30,40-46 · empty = all</span></label><input type="text" id="layers" value="15,30,45,56"></div>
+    <div><label>n_predict</label><input type="number" id="n_predict" value="1" min="1"></div>
+    <div><label>temperature</label><input type="number" id="temperature" value="0.7" step="0.1" min="0"></div>
+    <div><label>J-lens top-k</label><input type="number" id="jlens_k" value="10" min="1" max="40"></div>
+    <div style="flex:0 0 auto"><label class="chk"><input type="checkbox" id="jlens_jac" checked> Jacobian</label></div>
+    <div style="flex:0 0 auto"><label class="chk" title="Hide the server's --jlens-mask attractor tokens from the readout (no effect if the server has no mask)"><input type="checkbox" id="jlens_mask"> Mask attractors</label></div>
+    <div style="flex:0 0 auto"><label class="chk" title="Rescale the shown probabilities to the unmasked vocabulary"><input type="checkbox" id="jlens_renorm" checked> Renorm</label></div>
+    <div style="flex:0 0 auto"><label class="chk" title="Hide special tokens at every layer: control (bos/eos/pad, turn and media markers), reserved/unused slots, added tokens (think/tool), byte tokens"><input type="checkbox" id="jlens_special" checked> Mask special</label></div>
+  </div>
+  <div class="buttons">
+    <button class="main" id="sendBtn">Send request</button>
+    <span class="hint">Ctrl / ⌘ + Enter</span>
+    <span class="status" id="status"></span>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-title"><b class="grad-text">02</b> · Tokens</div>
+  <div class="chips" id="chips"><span class="hint">Send a request to see tokens.</span></div>
+  <div class="legend"><span class="g">▁</span> generated token · each prompt position's readout predicts the <i>next</i> token</div>
+
+  <div class="row" style="margin-top:14px; align-items:center">
+    <div style="flex:0 1 auto; min-width:0" class="panel-title">Layer map <span class="hint" style="text-transform:none;letter-spacing:0">— top-1 per layer, tinted pink → orange by probability; <span style="color:#5ee6b0">▁</span> = matches the actual next token</span></div>
+    <div style="flex:0 0 200px; margin-left:auto"><input type="text" id="map_layers" placeholder="map layers (auto)" title="e.g. 20,30-46 — empty = up to 16 evenly spaced"></div>
+  </div>
+  <div class="map-wrap" id="map-wrap"><div class="lens-empty">No data yet.</div></div>
+</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const vis = s => String(s).replaceAll(" ", "␣").replaceAll("\t", "⇥").replaceAll("\n", "↵")
+    .replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, "·"); // keep one readout row on one line
+
+  // Every position of the last response, in sequence order:
+  // { kind: "prompt" | "gen", pos, content, layers, probs, target }
+  // target = the token this position's readout is predicting.
+  let items = [];
+  let pinned = -1, hovered = -1;
+
+  // pink (p=0) → orange (p=1), alpha grows with p
+  function tint(p) {
+    p = Math.max(0, Math.min(1, p));
+    const h = (285 + 117 * p) % 360;
+    return `background:hsla(${h.toFixed(0)},85%,${(66 - 4 * p).toFixed(0)}%,${(0.12 + 0.83 * p).toFixed(2)});` +
+           (p > 0.55 ? 'color:#1a1020;--sm:rgba(26,16,32,0.7);' : '');
+  }
+  const pct = p => (p * 100).toFixed(p >= 0.1 ? 1 : 2) + '%';
+
+  // When served by llama-server (--path), default to the same origin.
+  if (/^https?:$/.test(location.protocol)) $('endpoint').value = location.origin + '/completion';
+
+  function setStatus(msg, type) { const el = $('status'); el.textContent = msg; el.className = 'status ' + (type || ''); }
+
+  function parseLayers(str) {
+    const out = [];
+    for (const part of str.split(',')) {
+      const m = part.trim().match(/^(\d+)\s*(?:-\s*(\d+))?$/);
+      if (!m) continue;
+      let a = parseInt(m[1], 10), b = m[2] !== undefined ? parseInt(m[2], 10) : a;
+      if (a > b) [a, b] = [b, a];
+      for (let n = a; n <= b; n++) if (!out.includes(n)) out.push(n);
+    }
+    return out;
+  }
+
+  // ---------------- request ----------------
+  async function sendRequest() {
+    const endpoint = $('endpoint').value.trim();
+    const body = {
+      model: $('model').value.trim(),
+      prompt: $('prompt').value,
+      temperature: parseFloat($('temperature').value) || 0,
+      repeat_penalty: 1.1,
+      repeat_last_n: 256,
+      penalize_nl: false,
+      ignore_eos: false,
+      presence_penalty: 0,
+      frequency_penalty: 0,
+      top_p: 0.95,
+      top_k: 40,
+      min_p: 0,
+      n_predict: Math.max(1, parseInt($('n_predict').value, 10) || 1),
+      n_probs: 10,
+      post_sampling_probs: true,
+      jlens_n_probs: Math.max(1, parseInt($('jlens_k').value, 10) || 10),
+      jlens_use_jacobian: $('jlens_jac').checked,
+      jlens_mask: $('jlens_mask').checked,
+      jlens_mask_renorm: $('jlens_renorm').checked,
+      jlens_mask_special: $('jlens_special').checked,
+      stream: false,
+      cache_prompt: false,
+      jlens_prompt: true,
+      jlens_layers: parseLayers($('layers').value.trim())
+    };
+
+    const btn = $('sendBtn');
+    btn.disabled = true;
+    setStatus('Sending to ' + endpoint + ' …', 'loading');
+    try {
+      const res = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      const data = await res.json();
+      load(data);
+      setStatus(`${items.filter(i => i.kind === 'prompt').length} prompt + ${items.filter(i => i.kind === 'gen').length} generated token(s).`, '');
+    } catch (e) {
+      setStatus('Error: ' + e.message + ' (check endpoint / CORS)', 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $('sendBtn').onclick = sendRequest;
+  $('prompt').addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') sendRequest(); });
+
+  function load(data) {
+    const promptProbs = data.jlens_prompt_probabilities || [];
+    const completionProbs = data.completion_probabilities || [];
+    const jlensProbs = data.jlens_probabilities || [];
+
+    items = promptProbs.map((t, i) => ({ kind: 'prompt', pos: t.pos ?? i, content: t.content ?? '', layers: t.layers || [], probs: t.probs }));
+    const n = items.length;
+    completionProbs.forEach((t, i) => items.push({
+      kind: 'gen', pos: n + i, content: t.content ?? '',
+      probs: t.probs || t.top_probs, layers: (jlensProbs[i] || {}).layers || []
+    }));
+    // a prompt position predicts the following token; a generated token's readout is
+    // taken where it was sampled, so it predicts itself
+    items.forEach((it, i) => { it.target = it.kind === 'gen' ? it.content : items[i + 1]?.content; });
+
+    pinned = -1; hovered = -1;
+    renderChips();
+    renderMap();
+    renderLens(true);
+  }
+
+  // ---------------- chips ----------------
+  function renderChips() {
+    const firstGen = items.findIndex(it => it.kind === 'gen');
+    $('chips').innerHTML = items.length ? items.map((it, i) =>
+      (i === firstGen && i > 0 ? '<span class="sep">→</span>' : '') +
+      `<span class="chip${it.kind === 'gen' ? ' gen' : ''}" data-i="${i}">${esc(it.content === '' ? '∅' : it.content)}</span>`
+    ).join('') : '<span class="hint">Empty response.</span>';
+  }
+
+  // ---------------- layer map ----------------
+  function allLayers() {
+    const s = new Set();
+    items.forEach(it => it.layers.forEach(l => s.add(l.layer)));
+    return [...s].sort((a, b) => a - b);
+  }
+  function mapLayers() {
+    const all = allLayers();
+    const want = parseLayers($('map_layers').value.trim()).filter(l => all.includes(l));
+    if (want.length) return want.sort((a, b) => a - b);
+    const MAX = 16;
+    if (all.length <= MAX) return all;
+    const pick = new Set();
+    for (let k = 0; k < MAX; k++) pick.add(all[Math.round(k * (all.length - 1) / (MAX - 1))]);
+    return [...pick];
+  }
+  function renderMap() {
+    const wrap = $('map-wrap');
+    const layers = mapLayers().reverse(); // deepest on top
+    if (!items.length || !layers.length) { wrap.innerHTML = '<div class="lens-empty">No layer data in the response.</div>'; return; }
+    let h = '<table class="map"><thead><tr><th class="lay">layer</th>' +
+      items.map((it, i) => `<th class="${it.kind === 'gen' ? 'gen' : ''}" data-i="${i}" title="${esc(it.kind)} · pos ${it.pos}">${esc(vis(it.content === '' ? '∅' : it.content))}</th>`).join('') +
+      '</tr></thead><tbody>';
+    for (const L of layers) {
+      h += `<tr><td class="lay">L${L}</td>`;
+      items.forEach((it, i) => {
+        const top = it.layers.find(l => l.layer === L)?.probs?.[0];
+        if (!top) { h += `<td class="cell" data-i="${i}"></td>`; return; }
+        const hit = it.target !== undefined && top.tok_str === it.target;
+        h += `<td class="cell${hit ? ' hit' : ''}" data-i="${i}" style="${tint(top.prob)}" title="L${L} · ${esc(top.tok_str)} · ${pct(top.prob)}">${esc(vis(top.tok_str))}</td>`;
+      });
+      h += '</tr>';
+    }
+    wrap.innerHTML = h + '</tbody></table>';
+    markState();
+  }
+  $('map_layers').addEventListener('input', renderMap);
+
+  // ---------------- lens panel ----------------
+  const shownIndex = () => hovered >= 0 ? hovered : pinned;
+
+  let lensShown = -2;
+  function renderLens(force) {
+    const idx = shownIndex();
+    if (idx === lensShown && !force) return;
+    lensShown = idx;
+    const body = $('lens-body'), it = items[idx];
+    $('lens-title').textContent = `03 · Layer inspector${$('jlens_jac').checked ? '' : ' (logit lens)'}`;
+    if (!it) {
+      body.innerHTML = `<div class="lens-empty">${items.length
+        ? 'Hover any token (or any cell of the layer map) to read out every layer here. Click to pin; ← → step through tokens; Esc unpins.'
+        : 'Send a request, then hover any token (or any cell of the layer map) to read out every layer here. Click to pin; ← → step through tokens; Esc unpins.'}</div>`;
+      return;
+    }
+    const chosen = it.probs?.find(p => p.tok_str === it.content);
+    const meta = `${it.kind === 'gen' ? 'generated' : 'prompt'} · pos ${it.pos}` +
+      (chosen ? ` · p=${pct(chosen.prob)}` : '') +
+      (it.target !== undefined ? ` · predicting ${vis(it.target)}` : '') +
+      (idx === pinned ? ' · pinned' : '');
+    let h = `<div id="lens-sel"><span class="tok">${esc(vis(it.content === '' ? '∅' : it.content))}</span><span class="meta">${esc(meta)}</span></div>`;
+    if (it.probs?.length) {
+      h += '<div id="lens-alts"><span class="cap">sampler</span>' + it.probs.map(p =>
+        `<span class="a${p.tok_str === it.content ? ' cur' : ''}">${esc(vis(p.tok_str))}<small>${pct(p.prob)}</small></span>`).join('') + '</div>';
+    }
+    h += '<div id="lens-rows">' + (it.layers.length
+      ? [...it.layers].reverse().map(l => `<div class="lrow"><span class="lay">L${l.layer}</span>` +
+          (l.probs ?? []).map(p => `<span class="lt${p.tok_str === it.target ? ' hit' : ''}" style="${tint(p.prob)}">${esc(vis(p.tok_str))}<small>${pct(p.prob)}</small></span>`).join('') +
+          '</div>').join('')
+      : '<div class="lens-empty">No J-lens readout came back for this token.</div>') + '</div>';
+    body.innerHTML = h;
+  }
+
+  // ---------------- interaction ----------------
+  let marked = { hov: -1, sel: -1 };
+  function markState() {
+    for (const [cls, idx] of [['hov', hovered], ['sel', pinned]]) {
+      if (marked[cls] >= 0) document.querySelectorAll(`[data-i="${marked[cls]}"]`).forEach(el => el.classList.remove(cls));
+      if (idx >= 0) document.querySelectorAll(`[data-i="${idx}"]`).forEach(el => el.classList.add(cls));
+      marked[cls] = idx;
+    }
+  }
+
+  const itemOf = e => { const el = e.target.closest?.('[data-i]'); return el ? +el.dataset.i : -1; };
+
+  document.addEventListener('mouseover', e => {
+    const i = itemOf(e);
+    if (i === hovered) return;
+    hovered = i; markState(); renderLens();
+  });
+
+  function pin(i, scroll) {
+    if (i < 0 || i >= items.length) return;
+    pinned = i; markState(); renderLens(true);
+    if (scroll) {
+      document.querySelector(`.chip[data-i="${i}"]`)?.scrollIntoView({ block: 'nearest' });
+      document.querySelector(`th[data-i="${i}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+  function unpin() { pinned = -1; markState(); renderLens(true); }
+
+  document.addEventListener('click', e => {
+    const i = itemOf(e);
+    if (i < 0) return;
+    if (i === pinned) unpin(); else pin(i);
+  });
+  // drag the orange edge to resize the lens panel; the width is remembered per browser
+  const LENS_W_KEY = 'jlens_prompt2.lensW';
+  const setLensW = px => document.documentElement.style.setProperty('--lens-w',
+    `${Math.round(Math.min(Math.max(px, 240), window.innerWidth - 240))}px`);
+  try { const w = +localStorage.getItem(LENS_W_KEY); if (w) setLensW(w); } catch {}
+  $('lens-grip').addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    const grip = e.currentTarget, x0 = e.clientX, w0 = $('lens').getBoundingClientRect().width;
+    grip.setPointerCapture(e.pointerId);
+    grip.classList.add('dragging'); document.body.classList.add('lens-resizing');
+    const move = ev => setLensW(w0 + ev.clientX - x0);
+    const up = () => {
+      grip.classList.remove('dragging'); document.body.classList.remove('lens-resizing');
+      grip.removeEventListener('pointermove', move);
+      try { localStorage.setItem(LENS_W_KEY, $('lens').getBoundingClientRect().width); } catch {}
+    };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up, { once: true });
+    grip.addEventListener('pointercancel', up, { once: true });
+    e.preventDefault();
+  });
+  $('lens-grip').addEventListener('dblclick', () => {
+    document.documentElement.style.removeProperty('--lens-w');
+    try { localStorage.removeItem(LENS_W_KEY); } catch {}
+  });
+  $('lens-prev').onclick = () => pin((pinned < 0 ? items.length : pinned) - 1, true);
+  $('lens-next').onclick = () => pin(pinned + 1, true);
+  document.addEventListener('keydown', e => {
+    if (!items.length || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    if (e.key === 'ArrowLeft')  { hovered = -1; pin((pinned < 0 ? items.length : pinned) - 1, true); e.preventDefault(); }
+    if (e.key === 'ArrowRight') { hovered = -1; pin(pinned + 1, true); e.preventDefault(); }
+    if (e.key === 'Escape')     unpin();
+  });
+</script>
+</body>
+</html>

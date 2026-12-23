@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>J-lens Image (/completion)</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg:     #0d1016;
+    --panel:  #151922;
+    --panel2: #1c212c;
+    --line:   #2a3040;
+    --ink:    #e8e6ef;
+    --muted:  #8a8fa3;
+    --pink:   #b96ee6;
+    --rose:   #e08ca0;
+    --orange: #f3bd3c;
+    --grad:   linear-gradient(135deg, var(--pink) 0%, var(--rose) 50%, var(--orange) 100%);
+    --error:  #ff6b7a;
+    --ok:     #5ee6b0;
+    --mono: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    --sans: 'Inter', system-ui, 'Helvetica Neue', Arial, sans-serif;
+    --lens-w: clamp(320px, 32vw, 620px);
+  }
+  * { box-sizing: border-box; }
+  ::selection { background: var(--rose); color: #120d18; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    background-image: radial-gradient(ellipse 60% 40% at 100% 0%, rgba(185,110,230,0.10), transparent 70%),
+                      radial-gradient(ellipse 50% 40% at 60% 100%, rgba(243,189,60,0.06), transparent 70%);
+    background-attachment: fixed;
+    color: var(--ink);
+    margin: 0;
+    padding: 18px 20px 28px calc(var(--lens-w) + 20px);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .grad-text { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  code { font-family: var(--mono); font-size: 0.92em; background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; color: var(--rose); }
+
+  .page-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+  .page-head h1 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
+  .page-head h1 code { font-size: 0.72em; font-weight: 600; vertical-align: middle; }
+  .page-head .meta { font-size: 11px; color: var(--muted); }
+
+  .panel {
+    position: relative;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px 16px;
+    margin-bottom: 14px;
+  }
+  .panel::before {
+    content: ''; position: absolute; left: 12px; right: 12px; top: -1px; height: 2px;
+    background: var(--grad); border-radius: 2px; opacity: 0.8;
+  }
+  .panel-title { font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  .panel-title b { font-weight: 800; }
+
+  label { display: block; margin: 10px 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  input[type=text], input[type=number], textarea, select {
+    width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    color: var(--ink); padding: 7px 10px; font-family: var(--mono); font-size: 13px;
+  }
+  input::placeholder, textarea::placeholder { color: #565c6e; }
+  input:focus, textarea:focus, select:focus { outline: none; border-color: var(--rose); box-shadow: 0 0 0 3px rgba(224,140,160,0.18); }
+  input[type=range] { width: 100%; accent-color: var(--rose); cursor: pointer; }
+  textarea { min-height: 92px; resize: vertical; }
+  .row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+  .row > div { flex: 1; min-width: 110px; }
+  .chk { display: flex; align-items: center; gap: 6px; margin: 14px 0 6px; color: var(--ink); font-weight: 500; cursor: pointer; }
+  .chk input { accent-color: var(--rose); }
+
+  #drop {
+    margin-top: 4px; background: var(--bg); border: 2px dashed var(--line); border-radius: 10px;
+    padding: 16px; text-align: center; cursor: pointer; color: var(--muted);
+    transition: border-color .15s, color .15s, background .15s;
+    display: flex; align-items: center; justify-content: center; gap: 14px;
+  }
+  #drop:hover, #drop.over { border-color: var(--rose); color: var(--rose); background: rgba(224,140,160,0.06); }
+  #drop img { max-height: 72px; max-width: 160px; border-radius: 6px; border: 1px solid var(--line); }
+
+  .buttons { margin-top: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  button.main {
+    background: var(--grad); color: #1a1020; border: none; border-radius: 8px;
+    padding: 9px 22px; font-weight: 800; font-size: 13px; cursor: pointer;
+    box-shadow: 0 4px 18px rgba(224,140,160,0.25); transition: filter .12s, transform .08s;
+  }
+  button.main:hover { filter: brightness(1.08); }
+  button.main:active { transform: translateY(1px); }
+  button.main:disabled { filter: grayscale(0.8) brightness(0.6); cursor: default; box-shadow: none; }
+  button.stop {
+    background: rgba(255, 107, 122, 0.16); color: var(--error); border: 1px solid rgba(255, 107, 122, 0.5);
+    box-shadow: none;
+  }
+  button.stop:hover:not(:disabled) { background: rgba(255, 107, 122, 0.26); filter: none; }
+  button.stop:disabled { opacity: 0.4; filter: none; }
+  button.small { background: var(--panel2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
+  button.small:hover { border-color: var(--rose); }
+
+  #status, #propsinfo, #fileinfo { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  #propsinfo { margin-top: 6px; white-space: pre-wrap; }
+  #fileinfo { margin-top: 6px; }
+  #status.loading { color: var(--orange); }
+  #status.loading::after { content: '▌'; margin-left: 2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .ok { color: var(--ok); }
+  .bad { color: var(--error); }
+
+  #warn {
+    display: none; margin-top: 12px; padding: 10px 12px;
+    border: 1px solid rgba(255, 107, 122, 0.5); border-radius: 8px;
+    background: rgba(255, 107, 122, 0.10); color: #ffb3bc; font-size: 13px; line-height: 1.45;
+  }
+  .hint { font-size: 11px; color: var(--muted); font-weight: 400; }
+  h2 { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.12em; margin: 16px 0 6px; }
+  h2:first-child { margin-top: 0; }
+
+  details {
+    margin-top: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px;
+  }
+  details summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); user-select: none; }
+  details summary:hover { color: var(--ink); }
+  details pre {
+    margin: 8px 0 2px; padding: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    font-family: var(--mono); font-size: 12px; color: var(--ink); white-space: pre-wrap; overflow-x: auto;
+  }
+
+  .chips {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; line-height: 2.1; font-family: var(--mono); font-size: 13px; min-height: 2.8em; word-break: break-word;
+  }
+  .chip { cursor: pointer; white-space: pre-wrap; border-radius: 4px; padding: 2px 2px; border-left: 1px solid #3a4152; }
+  .chip:hover, .chip.hov { background: rgba(224,140,160,0.18); }
+  .chip.gen { border-left-color: var(--orange); box-shadow: inset 0 -2px 0 var(--orange); }
+  .chip.sel { background: var(--grad); color: #1a1020; box-shadow: none; }
+
+  /* ---------- Image stage: the picture with one cell per image token on top ---------- */
+  #stage-wrap {
+    display: none; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    overflow: auto; max-height: 82vh; padding: 10px; scrollbar-width: thin;
+  }
+  #stage { position: relative; margin: 0 auto; line-height: 0; }
+  #stage img { display: block; width: 100%; height: 100%; border-radius: 4px; user-select: none; -webkit-user-drag: none; }
+  #grid { position: absolute; inset: 0; display: grid; }
+  .cell {
+    position: relative; cursor: pointer; overflow: hidden; white-space: pre;
+    font: 600 11px var(--mono); line-height: 1.2; color: var(--ink);
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    outline: 1px solid rgba(13,16,22,var(--grid-a, 0.35)); outline-offset: -1px;
+  }
+  .cell > i { position: absolute; inset: 0; opacity: var(--ov, 0.6); pointer-events: none; }
+  .cell > span { position: relative; padding: 0 1px; text-shadow: 0 0 3px rgba(13,16,22,0.9), 0 0 1px rgba(13,16,22,1); }
+  .cell.dark > span { color: #1a1020; text-shadow: 0 0 3px rgba(255,255,255,0.5); }
+  .cell.notext > span { display: none; }
+  .cell.hov { box-shadow: inset 0 0 0 2px rgba(255,255,255,0.85); z-index: 1; }
+  .cell.sel { box-shadow: inset 0 0 0 3px var(--rose), 0 0 0 1px #1a1020; z-index: 2; }
+
+  #legend { display: flex; align-items: center; gap: 8px; margin-top: 8px; font: 11px var(--mono); color: var(--muted); flex-wrap: wrap; }
+  #legend .ramp { width: 160px; height: 10px; border-radius: 3px; border: 1px solid var(--line); }
+
+  /* ---------- Readout panel (fixed left) ---------- */
+  #lens {
+    position: fixed; left: 0; top: 0; bottom: 0; width: var(--lens-w);
+    background: var(--panel); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; font-size: 13px;
+  }
+  #lens-grip { position: absolute; top: 0; bottom: 0; right: -6px; width: 11px; cursor: col-resize; z-index: 5; touch-action: none; }
+  #lens-grip::after {
+    content: ''; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px;
+    background: linear-gradient(180deg, var(--pink), var(--rose), var(--orange));
+    opacity: 0.7; transition: opacity 0.15s, width 0.15s, left 0.15s;
+  }
+  #lens-grip:hover::after, #lens-grip.dragging::after { opacity: 1; width: 4px; left: 3px; }
+  body.lens-resizing { cursor: col-resize; user-select: none; }
+  #lens-head { flex: none; padding: 12px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 6px; align-items: center; }
+  #lens-head .ttl { flex: 1; font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+  #lens-head button.small { padding: 3px 9px; }
+  #lens-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  #lens-sel { flex: none; padding: 10px 14px 6px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #lens-sel .tok {
+    font-family: var(--mono); font-size: 1.25em; font-weight: 700;
+    background: var(--grad); color: #1a1020; border-radius: 6px; padding: 0 8px;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  #lens-sel .meta { color: var(--muted); font-size: 0.85em; }
+  #lens-sel canvas { width: 72px; height: 72px; border-radius: 6px; border: 1px solid var(--line); image-rendering: pixelated; }
+  #lens-alts {
+    flex: none; display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 14px 10px;
+    border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 12px;
+  }
+  #lens-alts span { background: var(--panel2); border-radius: 4px; padding: 1px 6px; white-space: pre; }
+  #lens-alts span.cur { outline: 1px solid var(--orange); }
+  #lens-alts small, .lrow small { color: var(--sm, var(--muted)); margin-left: 4px; font-size: 0.82em; }
+  #lens-rows { flex: 1; min-height: 0; overflow: auto; padding: 4px 0; font-family: var(--mono); font-size: 12px; scrollbar-width: thin; }
+  /* fixed row height: fallback fonts for CJK/Thai/Cyrillic glyphs would otherwise grow the line box */
+  .lrow {
+    display: flex; gap: 5px; align-items: center; white-space: nowrap; width: max-content; min-width: 100%;
+    padding: 1px 14px; height: 1.6em; line-height: 1.6em; overflow-y: clip; box-sizing: content-box; cursor: pointer;
+  }
+  .lrow > span { height: 1.6em; line-height: 1.6em; overflow-y: clip; }
+  .lrow:hover { background: var(--panel2); }
+  .lrow.cur { background: rgba(185,110,230,0.16); }
+  .lrow .lay {
+    flex: none; width: 3em; color: var(--muted); position: sticky; left: 0;
+    background: var(--panel); margin-left: -14px; padding-left: 14px;
+  }
+  .lrow:hover .lay { background: var(--panel2); }
+  .lrow.cur .lay { color: var(--orange); }
+  .lrow .lt { flex: none; white-space: pre; border-radius: 4px; padding: 0 4px; }
+  .lens-empty { padding: 16px 14px; color: var(--muted); line-height: 1.5; }
+
+  @media (max-width: 900px) {
+    body { padding: 16px 16px 46vh; }
+    #lens { top: auto; width: auto; right: 0; height: 42vh; border-right: none; border-top: 1px solid var(--line); }
+    #lens-grip { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<aside id="lens">
+  <div id="lens-grip" title="Drag to resize · double-click to reset"></div>
+  <div id="lens-head">
+    <span class="ttl" id="lens-title">J-lens · layer → top tokens</span>
+    <button class="small" id="lens-prev" title="Previous position (←)">◀</button>
+    <button class="small" id="lens-next" title="Next position (→)">▶</button>
+  </div>
+  <div id="lens-body"><div class="lens-empty">Load an image and send it. Then hover a cell of the image (or any token) to read out what each layer holds at that position; click to pin it.</div></div>
+</aside>
+
+<header class="page-head">
+  <h1><span class="grad-text">J-lens</span> Image <code>/completion</code></h1>
+  <div class="meta">hover to preview · click to pin · ← → step · ↑ ↓ move a row · [ ] change layer · Esc unpins</div>
+</header>
+
+<div class="panel">
+  <div class="panel-title"><b class="grad-text">01</b> · Server &amp; Image</div>
+
+  <div class="row">
+    <div style="flex:4"><label>Server base URL</label><input type="text" id="base" value="http://localhost:8080"></div>
+    <div style="flex:0 0 auto; min-width:0"><button class="small" id="reprops">Fetch /props</button></div>
+  </div>
+  <div id="propsinfo">Fetching /props…</div>
+
+  <label>Image <span class="hint">— png, jpeg, webp, gif or bmp; click, drag &amp; drop, or paste</span></label>
+  <div id="drop"><span id="drop-text">Drop an image here or click to choose</span></div>
+  <input type="file" id="file" accept="image/*" hidden>
+  <div id="fileinfo"></div>
+
+  <div class="row">
+    <div><label>Template preset</label>
+      <select id="preset">
+        <option value="chatml" selected>ChatML — describe (MiMo)</option>
+        <option value="chatml_short">ChatML — one-line caption</option>
+        <option value="gemma4">Gemma 4 — describe</option>
+        <option value="raw">Raw (image only)</option>
+      </select>
+    </div>
+  </div>
+
+  <label>Prompt <span class="hint">— write <code>&lt;__media__&gt;</code> where the image goes; it's replaced with the server's real marker on send (auto-inserted if missing)</span></label>
+  <textarea id="prompt"></textarea>
+
+  <div class="row">
+    <div><label>max_tokens <span class="hint">(generated)</span></label><input type="number" id="max_tokens" value="48" min="1"></div>
+    <div><label>temperature</label><input type="number" id="temperature" value="0" step="0.1"></div>
+    <div><label>J-lens top-k</label><input type="number" id="jlens_k" value="5" min="1" max="40"></div>
+    <div style="flex:2"><label>J-lens layers <span class="hint">— e.g. <code>10,20,30-44</code>; empty = all fitted</span></label><input type="text" id="jlens_layers" placeholder="all"></div>
+    <div style="flex:0 0 auto"><label class="chk"><input type="checkbox" id="jlens_jac" checked> Jacobian <span class="hint">(off = logit lens)</span></label></div>
+  </div>
+  <div class="row">
+    <div style="flex:0 0 auto"><label class="chk" title="Hide the server's --jlens-mask attractor tokens from the readout (no effect if the server has no mask)"><input type="checkbox" id="jlens_mask" checked> Mask attractors <span class="hint">(server <code>--jlens-mask</code>)</span></label></div>
+    <div style="flex:0 0 auto"><label class="chk" title="Rescale the shown probabilities to the unmasked vocabulary"><input type="checkbox" id="jlens_renorm"> Renorm <span class="hint">(after mask)</span></label></div>
+    <div style="flex:0 0 auto"><label class="chk" title="Hide special tokens at every layer: control (bos/eos/pad, turn and media markers), reserved/unused slots, added tokens (think/tool), byte tokens"><input type="checkbox" id="jlens_special"> Mask special tokens</label></div>
+  </div>
+  <div class="row">
+    <div><label>Stop sequences <span class="hint">— comma separated</span></label><input type="text" id="stop"></div>
+  </div>
+
+  <div class="buttons">
+    <button class="main" id="send">Send</button>
+    <button class="main stop" id="abort" disabled>Stop</button>
+    <span id="status"></span>
+  </div>
+  <div id="warn"></div>
+</div>
+
+<div class="panel">
+  <div class="panel-title"><b class="grad-text">02</b> · Sequence &amp; Image</div>
+
+  <h2>Prompt before the image</h2>
+  <div class="chips" id="chips-pre"></div>
+
+  <h2>Image — one cell per image token</h2>
+  <div class="row" style="align-items:flex-end; margin-bottom:8px">
+    <div style="flex:0 0 150px"><label style="margin-top:0">Colour by</label>
+      <select id="mode">
+        <option value="top" selected>top token</option>
+        <option value="find">find a token</option>
+      </select>
+    </div>
+    <div style="flex:1.4" id="find-wrap" hidden><label style="margin-top:0">Token <span class="hint">— comma separated; case and leading spaces ignored</span></label><input type="text" id="find" placeholder="cat, dog"></div>
+    <div style="flex:2"><label style="margin-top:0">Layer <span class="hint" id="layerval"></span></label><input type="range" id="layer" min="0" max="0" value="0" step="1"></div>
+    <div style="flex:0 0 130px"><label style="margin-top:0">Overlay <span class="hint" id="ovval"></span></label><input type="range" id="ov" min="0" max="100" value="62"></div>
+    <div style="flex:0 0 130px"><label style="margin-top:0">Size <span class="hint" id="zoomval"></span></label><input type="range" id="zoom" min="25" max="300" value="100"></div>
+    <div style="flex:0 0 auto"><label class="chk" style="margin:0 0 6px"><input type="checkbox" id="celltext" checked> token text</label></div>
+  </div>
+  <div id="stage-wrap"><div id="stage"><img id="img" alt=""><div id="grid"></div></div></div>
+  <div id="legend"></div>
+
+  <h2>Prompt after the image</h2>
+  <div class="chips" id="chips-post"></div>
+
+  <h2>Generated</h2>
+  <div class="chips" id="chips-gen"></div>
+</div>
+
+<details><summary>Last request JSON (image truncated, real marker shown)</summary><pre id="reqjson"></pre></details>
+<details><summary>Last raw response <span class="hint">(lens readouts summarised)</span></summary><pre id="rawresp"></pre></details>
+
+<script>
+const PLACEHOLDER = "<__media__>";
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const vis = s => String(s).replaceAll(" ", "␣").replaceAll("\t", "⇥").replaceAll("\n", "↵")
+  .replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, "·"); // keep one readout row on one line
+const norm = s => String(s).trim().toLowerCase();
+
+// pink (p=0) → orange (p=1), alpha grows with p
+function tint(p) {
+  p = Math.max(0, Math.min(1, p));
+  const h = (285 + 117 * p) % 360;
+  return `background:hsla(${h.toFixed(0)},85%,${(66 - 4 * p).toFixed(0)}%,${(0.12 + 0.83 * p).toFixed(2)});` +
+         (p > 0.55 ? "color:#1a1020;--sm:rgba(26,16,32,0.7);" : "");
+}
+// solid fill for a grid cell; the overlay slider sets its opacity
+const fill = p => { p = Math.max(0, Math.min(1, p)); return `hsl(${((285 + 117 * p) % 360).toFixed(0)},85%,${(30 + 32 * p).toFixed(0)}%)`; };
+
+let serverMarker = null, modelName = "";
+let image = null;              // { file, b64, url, w, h }
+// Every position of the last request, in sequence order:
+// { kind: "text" | "image" | "gen", pos, content, layers, probs, k (image token index), x, y, nodata }
+let items = [];
+let grid = null;               // { nx, ny, n, first (items index of image token 0), exact }
+let layers = [];               // fitted layers present in the image readout, ascending
+let pinned = -1, hovered = -1;
+
+// ---------------- presets ----------------
+const presets = {
+  chatml:       { prompt: `<|im_start|>user\n${PLACEHOLDER}\nDescribe this image in detail.<|im_end|>\n<|im_start|>assistant\n`, stop: "<|im_end|>" },
+  chatml_short: { prompt: `<|im_start|>user\n${PLACEHOLDER}\nWhat is in this image? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n`, stop: "<|im_end|>" },
+  gemma4:       { prompt: `<|turn>user\n${PLACEHOLDER}\nDescribe this image in detail.<turn|>\n<|turn>model\n`, stop: "<turn|>" },
+  raw:          { prompt: `${PLACEHOLDER}`, stop: "" }
+};
+function applyPreset() { const p = presets[$("preset").value]; $("prompt").value = p.prompt; $("stop").value = p.stop; }
+$("preset").onchange = applyPreset;
+applyPreset();
+
+// ---------------- /props ----------------
+const base = () => $("base").value.replace(/\/+$/, "");
+// When served by llama-server (--path), default to the same origin.
+if (/^https?:$/.test(location.protocol)) $("base").value = location.origin;
+
+async function fetchProps() {
+  const info = $("propsinfo");
+  info.textContent = "Fetching /props…";
+  try {
+    const r = await fetch(base() + "/props");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const p = await r.json();
+    serverMarker = p.media_marker || PLACEHOLDER;
+    const vision = p.modalities?.vision;
+    modelName = (p.model_path || "").split("/").pop();
+    info.innerHTML =
+      `model: ${esc(modelName || "?")}\n` +
+      `vision: <span class="${vision ? "ok" : "bad"}">${vision ?? "unknown"}</span>   ` +
+      `media_marker: ${esc(serverMarker.length > 40 ? serverMarker.slice(0, 40) + "…" : serverMarker)}` +
+      (p.media_marker ? "" : " (not in /props, using default)");
+  } catch (e) {
+    serverMarker = null;
+    info.innerHTML = `<span class="bad">Could not fetch /props: ${esc(e.message)}</span> — will retry on send.`;
+  }
+}
+$("reprops").onclick = fetchProps;
+$("base").onchange = fetchProps;
+fetchProps();
+
+// ---------------- image loading ----------------
+async function loadImage(file) {
+  if (!file) return;
+  if (!/^image\//.test(file.type)) { $("fileinfo").innerHTML = `<span class="bad">${esc(file.name)} is not an image.</span>`; return; }
+  $("fileinfo").textContent = "Loading…";
+  try {
+    const buf = await file.arrayBuffer();
+    let bin = ""; const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    const b64 = btoa(bin);
+    const url = URL.createObjectURL(file);
+    const el = new Image();
+    await new Promise((ok, fail) => { el.onload = ok; el.onerror = () => fail(new Error("the browser cannot decode it")); el.src = url; });
+    if (image?.url) URL.revokeObjectURL(image.url);
+    image = { file, b64, url, w: el.naturalWidth, h: el.naturalHeight, el };
+    $("drop").innerHTML = `<img src="${url}" alt=""><span>${esc(file.name)} · click or drop to replace</span>`;
+    $("img").src = url;
+    $("fileinfo").textContent = `${file.name} · ${image.w}×${image.h} · ${Math.round(b64.length / 1024)} KB b64`;
+    items = []; grid = null; layers = []; pinned = hovered = -1;
+    renderAll();
+  } catch (e) {
+    image = null;
+    $("fileinfo").innerHTML = `<span class="bad">Could not load ${esc(file.name)}: ${esc(e.message)}</span>`;
+  }
+}
+
+const drop = $("drop");
+drop.onclick = () => $("file").click();
+$("file").onchange = e => { loadImage(e.target.files[0]); e.target.value = ""; };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); loadImage(e.dataTransfer.files[0]); };
+document.addEventListener("paste", e => {
+  const f = [...(e.clipboardData?.files ?? [])].find(f => /^image\//.test(f.type));
+  if (f) { loadImage(f); e.preventDefault(); }
+});
+
+// ---------------- prompt building ----------------
+function buildPrompt(marker) {
+  let text = $("prompt").value.split(PLACEHOLDER).join(marker);
+  const count = text.split(marker).length - 1;
+  if (count === 0) text = marker + "\n" + text;
+  else if (count > 1) throw new Error(`Prompt has ${count} media markers; this page sends one image.`);
+  return text;
+}
+
+// ---------------- response -> items ----------------
+// Image embeddings come back with media: "image" and no token. jlens_media gives the
+// chunk's first position and its token grid; a server without it leaves the grid to be
+// guessed from the picture's aspect ratio.
+function buildItems(res) {
+  const rows = [...(res.jlens_prompt_probabilities ?? [])].sort((a, b) => a.pos - b.pos);
+  const byPos = new Map(rows.map(r => [r.pos, r]));
+  const chunk = (res.jlens_media ?? []).find(m => m.type === "image");
+  const nPrompt = res.tokens_evaluated ?? (rows.length ? rows.at(-1).pos + 1 : 0);
+  const inChunk = pos => chunk ? pos >= chunk.pos && pos < chunk.pos + chunk.n_tokens : byPos.get(pos)?.media === "image" || !byPos.has(pos);
+  const out = []; let k = 0, missing = 0;
+  for (let pos = 0; pos < nPrompt; pos++) {
+    const r = byPos.get(pos);
+    if (inChunk(pos) && !(r && !r.media)) {
+      out.push({ kind: "image", pos, k: k++, content: "", layers: r?.layers ?? [], nodata: !r });
+      if (!r) missing++;
+    } else {
+      out.push({ kind: "text", pos, content: r?.content ?? "", layers: r?.layers ?? [], nodata: !r });
+    }
+  }
+  const cp = res.completion_probabilities ?? [], jp = res.jlens_probabilities ?? [];
+  for (let i = 0; i < Math.max(cp.length, jp.length); i++) {
+    out.push({ kind: "gen", pos: nPrompt + i, content: cp[i]?.content ?? jp[i]?.content ?? "", probs: cp[i]?.probs ?? [], layers: jp[i]?.layers ?? [] });
+  }
+
+  const n = k;
+  let nx, ny, exact = false;
+  const flat = n > 1 && (chunk?.nx === 1 || chunk?.ny === 1);
+  if (chunk?.nx && chunk?.ny && chunk.nx * chunk.ny === n && !flat) { nx = chunk.nx; ny = chunk.ny; exact = true; }
+  else {
+    nx = Math.max(1, Math.round(Math.sqrt(n * image.w / image.h)));
+    ny = Math.ceil(n / nx);
+  }
+  const first = out.findIndex(it => it.kind === "image");
+  for (const it of out) if (it.kind === "image") { it.x = it.k % nx; it.y = Math.floor(it.k / nx); }
+  const g = n ? { nx, ny, n, first, exact, flat, chunk } : null;
+  return { out, grid: g, missing, rows: rows.length };
+}
+
+// ---------------- rendering ----------------
+function chip(it, idx) {
+  const cls = "chip" + (it.kind === "gen" ? " gen" : "");
+  return `<span class="${cls}" data-i="${idx}">${esc(it.content === "" ? "∅" : it.content)}</span>`;
+}
+
+function curLayer() { return layers.length ? layers[Math.min(layers.length - 1, +$("layer").value)] : null; }
+
+function findTerms() { return $("find").value.split(",").map(norm).filter(Boolean); }
+
+// The value a cell is coloured by at the current layer: the top token's probability, or
+// the summed probability of the searched tokens (0 when none is in the top-k).
+function cellValue(it, layer) {
+  const probs = it.layers.find(l => l.layer === layer)?.probs ?? [];
+  if ($("mode").value === "find") {
+    const terms = findTerms();
+    if (!terms.length) return { p: 0, tok: null };
+    let p = 0, tok = null;
+    for (const q of probs) if (terms.includes(norm(q.tok_str))) { p += q.prob; tok ??= q.tok_str; }
+    return { p, tok };
+  }
+  const top = probs[0];
+  return top ? { p: top.prob, tok: top.tok_str } : { p: 0, tok: null };
+}
+
+function renderAll() {
+  const firstI = items.findIndex(it => it.kind === "image"), lastI = items.findLastIndex(it => it.kind === "image");
+  const pre = [], post = [], gen = [];
+  items.forEach((it, i) => {
+    if (it.kind === "gen") gen.push(chip(it, i));
+    else if (it.kind === "text") (firstI < 0 || i < firstI ? pre : post).push(chip(it, i));
+  });
+  $("chips-pre").innerHTML = pre.join(""); $("chips-post").innerHTML = post.join(""); $("chips-gen").innerHTML = gen.join("");
+  renderLayerSlider();
+  renderStage();
+  markState();
+  renderLens(true);
+}
+
+function renderLayerSlider() {
+  const s = $("layer");
+  s.max = Math.max(0, layers.length - 1);
+  if (+s.value > +s.max) s.value = s.max;
+  $("layerval").textContent = layers.length ? `L${curLayer()} (${+s.value + 1} / ${layers.length})` : "";
+}
+
+function stageSize() {
+  const wrap = $("stage-wrap");
+  const room = Math.max(200, (wrap.clientWidth || $("drop").clientWidth) - 22);
+  const fitW = Math.min(room, image.w * Math.max(1, 640 / Math.max(image.w, image.h)));
+  const w = fitW * (+$("zoom").value / 100);
+  return [w, w * image.h / image.w];
+}
+
+function renderStage() {
+  const wrap = $("stage-wrap");
+  if (!image) { wrap.style.display = "none"; $("legend").innerHTML = ""; return; }
+  wrap.style.display = "block";
+  const [w, h] = stageSize();
+  $("stage").style.width = w + "px"; $("stage").style.height = h + "px";
+  $("zoomval").textContent = `${$("zoom").value}%`;
+  $("ovval").textContent = `${$("ov").value}%`;
+  $("stage").style.setProperty("--ov", +$("ov").value / 100);
+  const g = $("grid");
+  if (!grid) { g.innerHTML = ""; $("legend").innerHTML = items.length ? "" : `<span>Send the image to read out the lens over its tokens.</span>`; return; }
+
+  g.style.gridTemplateColumns = `repeat(${grid.nx}, 1fr)`;
+  g.style.gridTemplateRows = `repeat(${grid.ny}, 1fr)`;
+  const cw = w / grid.nx, ch = h / grid.ny;
+  const showText = $("celltext").checked && cw >= 14 && ch >= 11;
+  const fs = Math.max(8, Math.min(15, ch * 0.42, cw / 3.2));
+  g.style.fontSize = fs + "px";
+  $("stage").style.setProperty("--grid-a", cw < 8 ? 0 : 0.35);
+  const layer = curLayer();
+  const find = $("mode").value === "find";
+  let html = "";
+  for (let i = grid.first; i < items.length; i++) {
+    const it = items[i];
+    if (it.kind !== "image") break;
+    const { p, tok } = it.nodata ? { p: 0, tok: null } : cellValue(it, layer);
+    const shade = find && !tok ? "transparent" : fill(p);
+    const alpha = find ? (tok ? 0.25 + 0.75 * Math.min(1, p * 2) : 0) : 1;
+    const label = tok == null ? "" : vis(tok.trim() === "" ? tok : tok.trim());
+    html += `<div class="cell${showText ? "" : " notext"}${p > 0.55 ? " dark" : ""}" data-i="${i}" title="${esc(tok == null ? "" : `${tok} · ${(p * 100).toFixed(1)}%`)}">` +
+            `<i style="background:${shade};opacity:calc(var(--ov) * ${alpha.toFixed(2)})"></i><span>${esc(label)}</span></div>`;
+  }
+  g.innerHTML = html;
+
+  const note = grid.exact ? `${grid.nx}×${grid.ny} grid` :
+    `${grid.n} image tokens laid out as ${grid.nx}×${grid.ny} (guessed from the aspect ratio — the server sent no matching grid)`;
+  $("legend").innerHTML = (layer == null ? "" :
+    `<span>${find ? "p(searched tokens)" : "top-token p"} at L${layer}</span><span>0%</span>` +
+    `<span class="ramp" style="background:linear-gradient(90deg,${fill(0)},${fill(0.5)},${fill(1)})"></span><span>100%</span>`) +
+    `<span>· ${esc(note)}</span>`;
+}
+
+// Reflect pinned / hovered on every element that stands for an item.
+function markState() {
+  document.querySelectorAll(".sel, .hov").forEach(e => e.classList.remove("sel", "hov"));
+  const mark = (i, cls) => { if (i >= 0) document.querySelectorAll(`[data-i="${i}"]`).forEach(e => e.classList.add(cls)); };
+  mark(pinned, "sel"); mark(hovered, "hov");
+}
+
+const shownIndex = () => hovered >= 0 ? hovered : pinned;
+
+// crop of the image tile under one token, for the readout header
+function tileCanvas(it) {
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = 72;
+  if (!image?.el || !grid) return cv;
+  const sw = image.w / grid.nx, sh = image.h / grid.ny;
+  const ctx = cv.getContext("2d");
+  const s = Math.min(72 / sw, 72 / sh), dw = sw * s, dh = sh * s;
+  ctx.drawImage(image.el, it.x * sw, it.y * sh, sw, sh, (72 - dw) / 2, (72 - dh) / 2, dw, dh);
+  return cv;
+}
+
+let lensShown = -2;
+function renderLens(force) {
+  const idx = shownIndex();
+  if (idx === lensShown && !force) return;
+  lensShown = idx;
+  const body = $("lens-body"), it = items[idx];
+  $("lens-title").textContent = `J-lens${$("jlens_jac").checked ? "" : " (logit lens)"} · layer → top tokens`;
+  if (!it) {
+    body.innerHTML = `<div class="lens-empty">${items.length
+      ? "Hover a cell of the image (or any token) to read out what each layer holds at that position. Click to pin it; ← → step through positions, ↑ ↓ move a row in the image."
+      : "Load an image and send it. Then hover a cell of the image (or any token) to read out what each layer holds at that position; click to pin it."}</div>`;
+    return;
+  }
+  let head, meta;
+  if (it.kind === "image") {
+    head = `▦ row ${it.y + 1}, col ${it.x + 1}`;
+    meta = `image token ${it.k + 1} / ${grid.n} · pos ${it.pos}`;
+  } else {
+    head = vis(it.content === "" ? "∅" : it.content);
+    const chosen = it.probs?.find(p => p.tok_str === it.content);
+    meta = `${it.kind === "gen" ? "generated" : "prompt"} · pos ${it.pos}${chosen ? ` · p=${(chosen.prob * 100).toFixed(2)}%` : ""}`;
+  }
+  let h = `<div id="lens-sel">${it.kind === "image" ? `<span id="tile"></span>` : ""}<span class="tok">${esc(head)}</span><span class="meta">${esc(meta)}${idx === pinned ? " · pinned" : ""}</span></div>`;
+  if (it.probs?.length) {
+    h += `<div id="lens-alts">` + it.probs.map(p => `<span class="${p.tok_str === it.content ? "cur" : ""}">${esc(vis(p.tok_str))}<small>${(p.prob * 100).toFixed(1)}%</small></span>`).join("") + `</div>`;
+  }
+  const cur = curLayer();
+  h += `<div id="lens-rows">` + (it.layers.length
+    ? [...it.layers].reverse().map(l => `<div class="lrow${it.kind === "image" && l.layer === cur ? " cur" : ""}" data-layer="${l.layer}"><span class="lay">L${l.layer}</span>` +
+        (l.probs ?? []).map(p => `<span class="lt" style="${tint(p.prob)}">${esc(vis(p.tok_str))}<small>${(p.prob * 100).toFixed(1)}%</small></span>`).join("") + `</div>`).join("")
+    : `<div class="lens-empty">${it.nodata
+        ? "The server sent no readout for this position. Image positions need a llama-server build that reads the lens out at media chunks."
+        : "No J-lens readout came back for this position."}</div>`) + `</div>`;
+  body.innerHTML = h;
+  if (it.kind === "image") $("tile").replaceWith(tileCanvas(it));
+}
+
+// ---------------- interaction ----------------
+const itemOf = e => { const el = e.target.closest?.("[data-i]"); return el ? +el.dataset.i : -1; };
+
+document.addEventListener("mouseover", e => {
+  const i = itemOf(e);
+  if (i === hovered) return;
+  hovered = i; markState(); renderLens();
+});
+
+function pin(i, { scroll = false } = {}) {
+  if (i < 0 || i >= items.length) return;
+  pinned = i;
+  markState(); renderLens(true);
+  if (scroll) document.querySelector(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function setLayer(l) {
+  const j = layers.indexOf(l);
+  if (j < 0) return;
+  $("layer").value = j;
+  renderLayerSlider(); renderStage(); markState(); renderLens(true);
+}
+
+document.addEventListener("click", e => {
+  const row = e.target.closest?.(".lrow[data-layer]");
+  if (row) { setLayer(+row.dataset.layer); return; }
+  const i = itemOf(e);
+  if (i < 0) return;
+  if (i === pinned) { pinned = -1; markState(); renderLens(true); return; }
+  pin(i);
+});
+
+// drag the right edge to resize the lens panel; the width is remembered per browser
+const LENS_W_KEY = "jlens_image.lensW";
+const setLensW = px => document.documentElement.style.setProperty("--lens-w",
+  `${Math.round(Math.min(Math.max(px, 240), window.innerWidth - 240))}px`);
+try { const w = +localStorage.getItem(LENS_W_KEY); if (w) setLensW(w); } catch {}
+$("lens-grip").addEventListener("pointerdown", e => {
+  if (e.button !== 0) return;
+  const grip = e.currentTarget, x0 = e.clientX, w0 = $("lens").getBoundingClientRect().width;
+  grip.setPointerCapture(e.pointerId);
+  grip.classList.add("dragging"); document.body.classList.add("lens-resizing");
+  const move = ev => setLensW(w0 + ev.clientX - x0);
+  const up = () => {
+    grip.classList.remove("dragging"); document.body.classList.remove("lens-resizing");
+    grip.removeEventListener("pointermove", move);
+    try { localStorage.setItem(LENS_W_KEY, $("lens").getBoundingClientRect().width); } catch {}
+    renderStage(); markState();
+  };
+  grip.addEventListener("pointermove", move);
+  grip.addEventListener("pointerup", up, { once: true });
+  grip.addEventListener("pointercancel", up, { once: true });
+  e.preventDefault();
+});
+$("lens-grip").addEventListener("dblclick", () => {
+  document.documentElement.style.removeProperty("--lens-w");
+  try { localStorage.removeItem(LENS_W_KEY); } catch {}
+  renderStage(); markState();
+});
+$("lens-prev").onclick = () => pin((pinned < 0 ? items.length : pinned) - 1, { scroll: true });
+$("lens-next").onclick = () => pin(pinned + 1, { scroll: true });
+document.addEventListener("keydown", e => {
+  if (!items.length || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+  const it = items[pinned];
+  if (e.key === "ArrowLeft")  { pin((pinned < 0 ? items.length : pinned) - 1, { scroll: true }); e.preventDefault(); }
+  if (e.key === "ArrowRight") { pin(pinned + 1, { scroll: true }); e.preventDefault(); }
+  if ((e.key === "ArrowUp" || e.key === "ArrowDown") && it?.kind === "image") {
+    const k = it.k + (e.key === "ArrowUp" ? -grid.nx : grid.nx);
+    if (k >= 0 && k < grid.n) pin(grid.first + k, { scroll: true });
+    e.preventDefault();
+  }
+  if (e.key === "[" || e.key === "]") {
+    const s = $("layer"), v = Math.max(0, Math.min(+s.max, +s.value + (e.key === "[" ? -1 : 1)));
+    if (v !== +s.value) { s.value = v; renderLayerSlider(); renderStage(); markState(); renderLens(true); }
+  }
+  if (e.key === "Escape") { pinned = -1; markState(); renderLens(true); }
+});
+
+const restage = () => { renderStage(); markState(); };
+$("layer").oninput = () => { renderLayerSlider(); restage(); renderLens(true); };
+$("zoom").oninput = restage;
+$("ov").oninput = () => { $("ovval").textContent = `${$("ov").value}%`; $("stage").style.setProperty("--ov", +$("ov").value / 100); };
+$("celltext").onchange = restage;
+$("find").oninput = restage;
+$("mode").onchange = () => { $("find-wrap").hidden = $("mode").value !== "find"; restage(); if ($("mode").value === "find") $("find").focus(); };
+window.addEventListener("resize", () => { if (image) restage(); });
+
+// ---------------- send ----------------
+let controller = null;
+
+$("send").onclick = async () => {
+  $("rawresp").textContent = ""; $("status").textContent = ""; $("status").className = ""; $("warn").style.display = "none";
+  if (!image) { $("status").innerHTML = `<span class="bad">Load an image first.</span>`; return; }
+  if (!serverMarker) await fetchProps();
+  const marker = serverMarker || PLACEHOLDER;
+
+  let text;
+  try { text = buildPrompt(marker); }
+  catch (e) { $("status").innerHTML = `<span class="bad">${esc(e.message)}</span>`; return; }
+
+  const stop = $("stop").value.split(",").map(s => s.trim()).filter(Boolean);
+  const body = {
+    prompt: { prompt_string: text, multimodal_data: [image.b64] },
+    n_predict: parseInt($("max_tokens").value) || 48,
+    temperature: parseFloat($("temperature").value) || 0,
+    n_probs: 10,
+    jlens_n_probs: parseInt($("jlens_k").value) || 5,
+    jlens_use_jacobian: $("jlens_jac").checked,
+    jlens_mask: $("jlens_mask").checked,
+    jlens_mask_renorm: $("jlens_renorm").checked,
+    jlens_mask_special: $("jlens_special").checked,
+    jlens_prompt: true,      // read the lens out at every prompt position, image included
+    cache_prompt: false,     // cached positions are not decoded again, so they get no readout
+    stream: false
+  };
+  const ls = $("jlens_layers").value.trim();
+  if (ls) body.jlens_layers = ls;
+  if (stop.length) body.stop = stop;
+
+  $("reqjson").textContent = JSON.stringify(body, (k, v) =>
+    k === "multimodal_data" ? v.map(s => s.slice(0, 40) + `...(${s.length} chars)`) : v, 2);
+
+  controller = new AbortController();
+  $("send").disabled = true; $("abort").disabled = false;
+  $("status").className = "loading";
+  $("status").textContent = "Encoding the image, reading out the lens…";
+  const t0 = performance.now();
+
+  try {
+    const res = await fetch(base() + "/completion", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (!res.ok) { const t = await res.text(); $("rawresp").textContent = t; throw new Error(`HTTP ${res.status}: ${t}`); }
+    const final = await res.json();
+    $("rawresp").textContent = JSON.stringify(final, (k, v) =>
+      (k === "jlens_prompt_probabilities" || k === "jlens_probabilities" || k === "completion_probabilities") && Array.isArray(v)
+        ? `[${v.length} entries]` : v, 2);
+
+    const prevLayer = curLayer();
+    const built = buildItems(final);
+    items = built.out; grid = built.grid; pinned = hovered = -1;
+    layers = [...new Set(items.filter(it => it.kind === "image").flatMap(it => it.layers.map(l => l.layer)))].sort((a, b) => a - b);
+    const keep = layers.indexOf(prevLayer);
+    $("layer").max = Math.max(0, layers.length - 1);
+    $("layer").value = keep >= 0 ? keep : Math.round((layers.length - 1) * 0.75);
+    renderAll();
+
+    const warn = [];
+    if (!built.rows) warn.push("The server returned no jlens_prompt_probabilities at all. Is it running with --jlens?");
+    else if (built.missing) warn.push(`The server returned no lens readout for ${built.missing} of the ${grid?.n ?? 0} image positions. ` +
+      `Media chunks are read out only by a llama-server build that includes the media readout.`);
+    if (grid && !grid.exact) warn.push(grid.flat
+      ? `The server reports this image's tokens as one ${grid.chunk.nx}×${grid.chunk.ny} strip (its projector has no spatial grid info), so the layout is guessed from the aspect ratio.`
+      : final.jlens_media
+      ? `The server's grid (${grid.chunk?.nx}×${grid.chunk?.ny}) does not match the ${grid.n} image tokens, so the layout is guessed from the aspect ratio.`
+      : "The server sent no jlens_media, so the token grid is guessed from the aspect ratio. Rebuild llama-server to get the exact grid.");
+    if (warn.length) { $("warn").style.display = "block"; $("warn").textContent = warn.join(" "); }
+
+    let msg = `Done in ${((performance.now() - t0) / 1000).toFixed(1)}s · prompt ${final.tokens_evaluated ?? "?"} tok (${grid?.n ?? 0} image` +
+      `${grid ? `, ${grid.nx}×${grid.ny}` : ""}) · generated ${final.tokens_predicted ?? "?"} tok`;
+    if (final.stop_type === "limit" || final.stopped_limit) msg += " · hit max_tokens";
+    $("status").className = "";
+    $("status").textContent = msg;
+  } catch (e) {
+    $("status").className = "";
+    $("status").innerHTML = e.name === "AbortError" ? "Aborted." : `<span class="bad">Error: ${esc(e.message)}</span>`;
+  } finally {
+    $("send").disabled = false; $("abort").disabled = true; controller = null;
+  }
+};
+
+$("abort").onclick = () => controller && controller.abort();
+</script>
+</body>
+</html>

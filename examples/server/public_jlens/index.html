@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>J-lens frontends</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1016; --panel: #151922; --line: #2a3040;
+    --ink: #e8e6ef; --muted: #8a8fa3;
+    --grad: linear-gradient(135deg, #b96ee6 0%, #e08ca0 50%, #f3bd3c 100%);
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--ink); margin: 0; padding: 32px 20px;
+    font: 15px/1.5 system-ui, "Helvetica Neue", Arial, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 28px; letter-spacing: -0.02em; margin: 0 0 6px; }
+  p { color: var(--muted); margin: 0 0 24px; }
+  a.card {
+    display: block; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 16px 18px; margin: 0 0 12px;
+    color: inherit; text-decoration: none; transition: border-color .12s, background .12s;
+  }
+  a.card:hover { border-color: #e08ca0; background: #1c212c; }
+  .title { font-weight: 800; font-size: 17px; }
+  .title span { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .desc { color: var(--muted); font-size: 13px; margin-top: 3px; }
+  code { font-size: 12px; color: #e08ca0; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span style="background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent">J-lens</span> frontends</h1>
+  <p>Standalone viewers for the Jacobian-lens readout served by <code>/completion</code>.</p>
+
+  <a class="card" href="prompt.html">
+    <div class="title">Prompt &amp; layer viewer</div>
+    <div class="desc">Text prompt plus generated tokens, with a per-layer token map.</div>
+  </a>
+  <a class="card" href="images.html">
+    <div class="title">Image viewer</div>
+    <div class="desc">Image tokens in their spatial grid, with layer readouts for every image position.</div>
+  </a>
+  <a class="card" href="audio.html">
+    <div class="title">Audio viewer</div>
+    <div class="desc">Spectrogram timeline with one column per audio token and a per-layer token strip.</div>
+  </a>
+</main>
+</body>
+</html>
