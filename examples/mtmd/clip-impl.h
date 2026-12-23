@@ -42,6 +42,7 @@
 #define KEY_FEATURE_LAYER       "clip.vision.feature_layer"
 #define KEY_PROJ_SCALE_FACTOR   "clip.vision.projector.scale_factor"
 #define KEY_SPATIAL_MERGE_SIZE  "clip.vision.spatial_merge_size"
+#define KEY_SWIGLU_CLAMP        "clip.vision.swiglu_clamp"
 #define KEY_TEMPORAL_PATCH_SIZE "clip.vision.temporal_patch_size"
 #define KEY_IS_DEEPSTACK_LAYERS "clip.vision.is_deepstack_layers"
 
@@ -228,6 +229,7 @@ enum projector_type {
     PROJECTOR_TYPE_DEEPSEEK4V,
     PROJECTOR_TYPE_DEEPSEEK41,
     PROJECTOR_TYPE_GLM4V,
+    PROJECTOR_TYPE_GLM5V,
     PROJECTOR_TYPE_MIMOVL,
     PROJECTOR_TYPE_MIMO_AUDIO,
     PROJECTOR_TYPE_INKLING2V,
@@ -270,6 +272,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_DEEPSEEK4V, "deepseek4v"},
     { PROJECTOR_TYPE_DEEPSEEK41, "deepseek41"},
     { PROJECTOR_TYPE_GLM4V,      "glm4v"},
+    { PROJECTOR_TYPE_GLM5V,      "glm5v"},
     { PROJECTOR_TYPE_MIMOVL,           "mimovl"},
     { PROJECTOR_TYPE_MIMO_AUDIO,       "mimo_audio"},
     { PROJECTOR_TYPE_INKLING2V,        "inkling2v"},

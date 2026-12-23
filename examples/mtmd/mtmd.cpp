@@ -310,6 +310,11 @@ struct mtmd_context {
             // <|content_image|> opens the image block
             img_beg = "<|content_image|>";
         }
+        else if (proj == PROJECTOR_TYPE_GLM5V) {
+            // <|begin_of_image|> ... (image embeddings) ... <|end_of_image|>
+            img_beg = "<|begin_of_image|>";
+            img_end = "<|end_of_image|>";
+        }
         else if (proj == PROJECTOR_TYPE_MUSE_GLIMMER || proj == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
             img_beg = "<|image_start|>";
             img_end = "<|image_end|>";
